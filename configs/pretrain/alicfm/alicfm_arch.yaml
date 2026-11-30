@@ -24,7 +24,7 @@ model:
     r3gan_gamma: 1.0
 data:
   name: arch
-  root: ${FLOW2PC_MFM_DATA_ROOT}/arch/seed42
+  root: ${FLOW2PC_MFM_DATA_ROOT}/prepared/arch/seed42
   params: {}
 training:
   protocol: endpoints
