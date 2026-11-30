@@ -440,7 +440,7 @@ def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, devi
     from flow2pc.distill.runner import _identity, load_resources
     from flow2pc.distill.student import build_student_from_config
     from flow2pc.utils.experiment import ExperimentConfig
-    from flow2pc.utils.mfm_config import checkpoint_training_config, validate_config
+    from flow2pc.utils.mfm_mmfm_config import checkpoint_training_config, validate_config
     checkpoint_path = Path(checkpoint_path)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if checkpoint.get("model_type") not in {"metric_pc_distill", "mmfm_pc_distill"}:
@@ -455,12 +455,7 @@ def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, devi
     student.load_state_dict(checkpoint["state_dict"], strict=True)
     destination = Path(output_dir) if output_dir is not None else checkpoint_path.resolve().parents[1] / "reevaluation"
     if config.training.get("selection_metric") in ("direct_w1", "direct_w2"):
-        if dataset_tag(data) == "gom":
-            from flow2pc.distill.gom_direct import compare_full, validation_protocol
-        elif config.training["selection_metric"] == "direct_w2":
-            from flow2pc.distill.beijing_direct import compare_full, validation_protocol
-        else:
-            from flow2pc.distill.direct_sampling import compare_full, validation_protocol
+        from flow2pc.distill.mfm_mmfm_direct_sampling import compare_full, validation_protocol
         from flow2pc.utils.checkpoint import sha256
 
         if checkpoint.get("best_step") != checkpoint["step"]:

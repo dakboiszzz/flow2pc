@@ -1,4 +1,4 @@
-"""Direct-W1 selection and full-population student/teacher comparisons.
+"""Direct W1/W2 selection and full-population student/teacher comparisons.
 
 These opt-in protocols never integrate the student velocity. The teacher retains
 its saved solver. Full OT is serialized across launcher processes.
@@ -242,6 +242,10 @@ def _knot_validation_protocol(data, teacher, training, evaluation):
 
 
 def validation_protocol(data, teacher, training, evaluation):
+    if dataset_tag(data) == "gom":
+        return _gom_validation_protocol(data, teacher, training, evaluation)
+    if dataset_tag(data) == "beijing" and training.get("selection_metric") == "direct_w2":
+        return _beijing_validation_protocol(data, teacher, training, evaluation)
     if dataset_tag(data) == "lidar":
         return _lidar_validation_protocol(data, teacher, training, evaluation)
     is_mfm_snapshot_teacher = (
@@ -483,6 +487,10 @@ def _sample(student, count, time, batch_size, seed, device):
 @torch.no_grad()
 def validate_direct(student, data, protocol, device):
     """Only PC samples and references; no teacher call and no ODE dependency."""
+    if dataset_tag(data) == "gom":
+        return _gom_validate_direct(student, data, protocol, device)
+    if dataset_tag(data) == "beijing" and protocol.get("selection") == "direct_w2":
+        return _beijing_validate_direct(student, data, protocol, device)
     if protocol.get("profile") == "knot":
         lock_path = REPO_ROOT / "outputs/.evaluation_locks/direct-full.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -606,6 +614,10 @@ def _baseline(teacher, data, protocol, teacher_data_identity, evaluation, direct
 @torch.no_grad()
 def compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output):
     """Serialize full OT globally; cache teacher, score all references and PC points."""
+    if dataset_tag(data) == "gom":
+        return _gom_compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output)
+    if dataset_tag(data) == "beijing" and protocol.get("selection") == "direct_w2":
+        return _beijing_compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output)
     lock_path = REPO_ROOT / "outputs/.evaluation_locks/direct-full.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     previous = student.training
@@ -646,5 +658,319 @@ def compare_full(student, teacher, data, protocol, teacher_data_identity, evalua
                 "comparison": "full populations; student direct vs its own teacher ODE; no truncation",
                 "preprocessing": data.normalization,
             }
+    finally:
+        student.train(previous)
+
+
+# Gom direct selection retains its checkpoint-bound metric and source protocol.
+GOM_HOLDOUTS = [1, 3, 5, 7]
+
+
+def _gom_validation_protocol(data, teacher, training, evaluation):
+    if (dataset_tag(data) != "gom" or data.dim != 2 or len(data.times) != 9
+            or list(data.heldout_indices) != GOM_HOLDOUTS
+            or list(data.observed_indices) != [0, 2, 4, 6, 8]
+            or training.get("seed", 42) != 42
+            or any(not math.isclose(float(t), i / 8, abs_tol=1e-7) for i, t in enumerate(data.times))
+            or evaluation.get("metric_space") != "dataset"
+            or evaluation.get("raw_coordinates_float64") is not True
+            or evaluation.get("solver") != "euler_fixed"
+            or evaluation.get("ode_substeps") != 100):
+        raise ValueError("GoM direct tuning requires the saved seed-42 four-holdout raw-coordinate protocol")
+    if teacher.metadata.get("method") == "mmfm":
+        method, metric, source_indices, policy = "mmfm", "w2", {i: 0 for i in GOM_HOLDOUTS}, "full"
+    elif (teacher.metadata.get("format") == "mfm_snapshots_v1"
+          and teacher.metadata.get("snapshot_identity") == data.source_info.get("identity")):
+        method, metric, source_indices, policy = "mfm", "w2", {i: i - 1 for i in GOM_HOLDOUTS}, "full"
+    else:
+        raise ValueError("GoM direct tuning needs a checkpoint-bound MFM or MMFM teacher")
+    if ((metric == "w2") != (training.get("selection_metric") == "direct_w2")
+            or evaluation.get("transport_w2_population_policy") != policy
+            or any(len(data.marginals[i]) != 111 for i in range(9))
+            or training.get("direct_validation_samples") != 111
+            or any(not len(data.train_marginals[i]) for i in data.observed_indices)
+            or any(len(data.train_marginals[i]) for i in GOM_HOLDOUTS)):
+        raise ValueError("GoM direct protocol differs from the teacher's metric, source or full populations")
+    _, space = _metric_transform(data, evaluation)
+    if space != "raw_feature_coordinates":
+        raise ValueError("GoM metric must use raw feature coordinates")
+    return {"version": 1, "selection": f"direct_{metric}", "method": method,
+            "time_indices": GOM_HOLDOUTS, "source_indices": {str(k): v for k, v in source_indices.items()},
+            "model_times": [float(t) for t in data.times],
+            "physical_times": data.source_info.get("physical_times"),
+            "time_transform": data.source_info.get("time_transform"),
+            "metric_space": "dataset", "raw_coordinates_float64": True,
+            "space": space, "population_policy": policy,
+            "aggregation": "mean_over_four_holdouts", "samples": 111,
+            "seeds": training.get("direct_validation_seeds", [1234, 1235, 1236]),
+            "report_seeds": training.get("direct_report_seeds", [2026, 2027, 2028]),
+            "batch_size": evaluation.get("batch_size", 128),
+            "marginal_sha256": {str(i): tensor_identity(data.marginals[i].flatten(1)) for i in range(9)},
+            "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100,
+                               "max_nfe": evaluation.get("max_nfe", 50000)},
+            "note": "Four temporal holdouts select checkpoints and trials; tuning, not independent test"}
+
+
+def _gom_inputs(data, protocol):
+    values = [x.flatten(1) for x in data.marginals]
+    if any(tensor_identity(x) != protocol["marginal_sha256"][str(i)] for i, x in enumerate(values)):
+        raise ValueError("GoM marginal identity changed")
+    return values
+
+
+@torch.no_grad()
+def _gom_validate_direct(student, data, protocol, device):
+    values = _gom_inputs(data, protocol)
+    transform, space = _metric_transform(data, protocol)
+    metric, order = "w2", 2
+    previous = student.training
+    student.eval()
+    try:
+        rows = []
+        for seed in protocol["seeds"]:
+            per_time = {}
+            for i in GOM_HOLDOUTS:
+                predicted = _sample(student, 111, data.times[i], protocol["batch_size"], seed + i, device)
+                per_time[str(i)] = emd(transform(values[i]), transform(predicted), order=order)
+            rows.append({"seed": seed, metric: fmean(per_time.values()), f"per_time_{metric}": per_time})
+        scores = [row[metric] for row in rows]
+        if any(not math.isfinite(x) or x < 0 for x in scores):
+            raise FloatingPointError("Invalid GoM direct selection score")
+        return fmean(scores), {"mean": fmean(scores), "std": pstdev(scores),
+                               "replicates": rows, "space": space}
+    finally:
+        student.train(previous)
+
+
+def _gom_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
+    values = _gom_inputs(data, protocol)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "teacher.pt"
+    binding = {"teacher_data_identity": teacher_data_identity, "protocol": protocol}
+    if path.exists():
+        cached = torch.load(path, map_location="cpu", weights_only=True)
+        if (cached.get("binding") != binding
+                or cached.get("payload_identity") != identity({k: v for k, v in cached.items() if k != "payload_identity"})):
+            raise ValueError("GoM teacher baseline cache differs; use a fresh batch")
+    else:
+        settings = {**evaluation, **protocol["teacher_solver"], "batch_size": protocol["batch_size"]}
+        transform, _ = _metric_transform(data, protocol)
+        metric, order = "w2", 2
+        scores, point_hashes = {}, {}
+        with evaluation_seed(2026, device):
+            if protocol["method"] == "mmfm":
+                source = values[0]
+                times = data.times.to(device=device, dtype=source.dtype)
+                paths = _rollout(teacher.velocity, source.to(device), times, settings)
+                predicted = {i: paths[i] for i in GOM_HOLDOUTS}
+            else:
+                predicted = {}
+                for i in GOM_HOLDOUTS:
+                    source = values[i - 1]
+                    times = data.times[[i - 1, i]].to(device=device, dtype=source.dtype)
+                    predicted[i] = _rollout(teacher.velocity, source.to(device), times, settings)[-1]
+        for i in GOM_HOLDOUTS:
+            scores[str(i)] = emd(transform(values[i]), transform(predicted[i]), order=order)
+            point_hashes[str(i)] = tensor_identity(predicted[i])
+        cached = {"binding": binding, f"per_time_{metric}": scores,
+                  metric: fmean(scores.values()), "points_sha256": point_hashes}
+        cached["payload_identity"] = identity(cached)
+        with atomic_path(path) as temporary:
+            torch.save(cached, temporary)
+    atomic_json(directory / "teacher.json", {**cached, "cache_sha256": sha256(path)})
+    return cached
+
+
+@torch.no_grad()
+def _gom_compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output):
+    lock_path = REPO_ROOT / "outputs/.evaluation_locks/direct-full.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = student.training
+    student.eval()
+    try:
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            baseline = _gom_teacher_baseline(teacher, data, protocol, teacher_data_identity,
+                                         evaluation, evaluation["teacher_baseline_dir"], device)
+            values = _gom_inputs(data, protocol)
+            transform, space = _metric_transform(data, protocol)
+            metric, order = "w2", 2
+            rows = []
+            for seed in protocol["report_seeds"]:
+                per_time = {}
+                for i in GOM_HOLDOUTS:
+                    predicted = _sample(student, 111, data.times[i], protocol["batch_size"], seed + i, device)
+                    per_time[str(i)] = emd(transform(values[i]), transform(predicted), order=order)
+                    with atomic_path(Path(output) / f"direct_samples_time-{i}_seed-{seed}.pt") as temporary:
+                        torch.save(predicted, temporary)
+                rows.append({"seed": seed, metric: fmean(per_time.values()), f"per_time_{metric}": per_time})
+            scores = [r[metric] for r in rows]
+            return {"schema_version": 1, "student_selection": f"direct_{metric}",
+                    "selection_protocol": protocol, "method": protocol["method"],
+                    "space": space, "time_indices": GOM_HOLDOUTS,
+                    "teacher_data_identity": teacher_data_identity,
+                    "teacher": {metric: baseline[metric], f"per_time_{metric}": baseline[f"per_time_{metric}"],
+                                "solver": protocol["teacher_solver"]},
+                    "student_direct": {f"mean_{metric}": fmean(scores), f"std_{metric}": pstdev(scores),
+                                       "replicates": rows},
+                    "student_minus_teacher": fmean(scores) - baseline[metric],
+                    "comparison": "four full GoM populations under each teacher's saved metric and source",
+                    "note": protocol["note"], "preprocessing": data.normalization}
+    finally:
+        student.train(previous)
+
+
+# Beijing direct selection retains its checkpoint-bound metric and source protocol.
+BEIJING_HOLDOUTS = [2, 5, 8, 11]
+
+
+def _beijing_validation_protocol(data, teacher, training, evaluation):
+    if (dataset_tag(data) != "beijing" or data.dim != 1 or len(data.times) != 13
+            or list(data.heldout_indices) != BEIJING_HOLDOUTS or list(data.observed_indices)
+            != [i for i in range(13) if i not in BEIJING_HOLDOUTS]
+            or training.get("seed", 42) != 42
+            or not torch.allclose(data.times.double(), torch.linspace(0, 1, 13).double(), atol=1e-7)
+            or evaluation.get("metric_space") != "dataset"
+            or evaluation.get("raw_coordinates_float64") is not True
+            or evaluation.get("transport_w2_population_policy") != "truncate"
+            or evaluation.get("solver") != "dopri5"
+            or evaluation.get("tolerance") != 1e-5):
+        raise ValueError("Beijing direct W2 requires the saved 1D seed-42/four-holdout raw-coordinate protocol")
+    if teacher.metadata.get("method") == "mmfm":
+        method = "mmfm"
+    elif (teacher.metadata.get("format") == "mfm_snapshots_v1"
+          and teacher.metadata.get("snapshot_identity") == data.source_info.get("identity")):
+        method = "mfm"
+    else:
+        raise ValueError("Beijing direct W2 needs a checkpoint-bound MFM or MMFM teacher")
+    if any(not len(data.train_marginals[i]) for i in data.observed_indices):
+        raise ValueError("Beijing observed training marginal is empty")
+    if any(len(data.train_marginals[i]) for i in BEIJING_HOLDOUTS):
+        raise ValueError("Beijing holdout entered student training")
+    source = data.marginals[0].flatten(1)
+    count = training.get("direct_validation_samples", 512)
+    if not len(source) or any(len(data.marginals[i]) < count for i in BEIJING_HOLDOUTS):
+        raise ValueError("Beijing direct W2 needs enough source and holdout points")
+    _, space = _metric_transform(data, evaluation)
+    if space != "raw_feature_coordinates":
+        raise ValueError("Beijing direct W2 needs raw feature coordinates")
+    return {"version": 1, "selection": "direct_w2", "method": method,
+            "time_indices": BEIJING_HOLDOUTS, "source_index": 0,
+            "model_times": [float(x) for x in data.times],
+            "physical_times": data.source_info.get("physical_times"),
+            "time_transform": data.source_info.get("time_transform"),
+            "metric_space": "dataset", "raw_coordinates_float64": True,
+            "space": space, "population_policy": "first min(reference_count, prediction_count) rows",
+            "aggregation": "mean_over_four_holdouts", "samples": count,
+            "seeds": training.get("direct_validation_seeds", [1234, 1235, 1236]),
+            "report_seeds": training.get("direct_report_seeds", [2026, 2027, 2028]),
+            "batch_size": evaluation.get("batch_size", 128),
+            "source_sha256": tensor_identity(source),
+            "reference_sha256": {str(i): tensor_identity(data.marginals[i].flatten(1)) for i in BEIJING_HOLDOUTS},
+            "source_count": len(source),
+            "reference_count": {str(i): len(data.marginals[i]) for i in BEIJING_HOLDOUTS},
+            "teacher_solver": {"solver": "dopri5", "tolerance": 1e-5,
+                               "max_nfe": evaluation.get("max_nfe", 50000)},
+            "note": "Four holdouts select checkpoints and trials; tuning, not an independent test"}
+
+
+def _beijing_inputs(data, protocol):
+    source = data.marginals[0].flatten(1)
+    references = {i: data.marginals[i].flatten(1) for i in BEIJING_HOLDOUTS}
+    if (tensor_identity(source) != protocol["source_sha256"]
+            or any(tensor_identity(references[i]) != protocol["reference_sha256"][str(i)] for i in BEIJING_HOLDOUTS)):
+        raise ValueError("Beijing source or holdout identity changed")
+    return source, references
+
+
+@torch.no_grad()
+def _beijing_validate_direct(student, data, protocol, device):
+    source, references = _beijing_inputs(data, protocol)
+    transform, space = _metric_transform(data, protocol)
+    previous = student.training
+    student.eval()
+    try:
+        rows = []
+        for seed in protocol["seeds"]:
+            by_time = {}
+            for i in BEIJING_HOLDOUTS:
+                target = fixed_subset(references[i], protocol["samples"], seed + 10001 + i)
+                predicted = _sample(student, min(len(source), len(target)), data.times[i],
+                                    protocol["batch_size"], seed + i, device)
+                n = min(len(target), len(predicted))
+                by_time[str(i)] = emd(transform(target[:n]), transform(predicted[:n]), order=2)
+            rows.append({"seed": seed, "w2": fmean(by_time.values()), "per_time_w2": by_time})
+        scores = [r["w2"] for r in rows]
+        if any(not math.isfinite(x) or x < 0 for x in scores):
+            raise FloatingPointError("Invalid Beijing direct W2")
+        return fmean(scores), {"mean": fmean(scores), "std": pstdev(scores),
+                               "replicates": rows, "space": space}
+    finally:
+        student.train(previous)
+
+
+def _beijing_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
+    source, references = _beijing_inputs(data, protocol)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "teacher.pt"
+    binding = {"teacher_data_identity": teacher_data_identity, "protocol": protocol}
+    if path.exists():
+        cached = torch.load(path, map_location="cpu", weights_only=True)
+        if (cached.get("binding") != binding
+                or cached.get("payload_identity") != identity({k: v for k, v in cached.items() if k != "payload_identity"})):
+            raise ValueError("Beijing teacher baseline cache differs; use a fresh batch")
+    else:
+        with evaluation_seed(2026, device):
+            points = _rollout(teacher.velocity, source.to(device), data.times.to(device=device, dtype=source.dtype),
+                              {**evaluation, **protocol["teacher_solver"], "batch_size": protocol["batch_size"]})
+        transform, _ = _metric_transform(data, protocol)
+        scores = {}
+        for i in BEIJING_HOLDOUTS:
+            n = min(len(references[i]), len(points[i]))
+            scores[str(i)] = emd(transform(references[i][:n]), transform(points[i][:n]), order=2)
+        cached = {"binding": binding, "per_time_w2": scores, "w2": fmean(scores.values()),
+                  "points_sha256": {str(i): tensor_identity(points[i]) for i in BEIJING_HOLDOUTS}}
+        cached["payload_identity"] = identity(cached)
+        with atomic_path(path) as temporary:
+            torch.save(cached, temporary)
+    atomic_json(directory / "teacher.json", {**cached, "cache_sha256": sha256(path)})
+    return cached
+
+
+@torch.no_grad()
+def _beijing_compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output):
+    lock_path = REPO_ROOT / "outputs/.evaluation_locks/direct-full.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = student.training
+    student.eval()
+    try:
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            baseline = _beijing_teacher_baseline(teacher, data, protocol, teacher_data_identity,
+                                         evaluation, evaluation["teacher_baseline_dir"], device)
+            source, references = _beijing_inputs(data, protocol)
+            transform, space = _metric_transform(data, protocol)
+            rows = []
+            for seed in protocol["report_seeds"]:
+                by_time = {}
+                for i in BEIJING_HOLDOUTS:
+                    predicted = _sample(student, len(source), data.times[i], protocol["batch_size"], seed + i, device)
+                    n = min(len(references[i]), len(predicted))
+                    by_time[str(i)] = emd(transform(references[i][:n]), transform(predicted[:n]), order=2)
+                    with atomic_path(Path(output) / f"direct_samples_time-{i}_seed-{seed}.pt") as temporary:
+                        torch.save(predicted, temporary)
+                rows.append({"seed": seed, "w2": fmean(by_time.values()), "per_time_w2": by_time})
+            scores = [r["w2"] for r in rows]
+            return {"schema_version": 1, "student_selection": "direct_w2", "selection_protocol": protocol,
+                    "method": protocol["method"], "space": space, "time_indices": BEIJING_HOLDOUTS,
+                    "teacher_data_identity": teacher_data_identity,
+                    "teacher": {"w2": baseline["w2"], "per_time_w2": baseline["per_time_w2"],
+                                "solver": protocol["teacher_solver"]},
+                    "student_direct": {"mean_w2": fmean(scores), "std_w2": pstdev(scores), "replicates": rows},
+                    "student_minus_teacher": fmean(scores) - baseline["w2"],
+                    "comparison": "four full Beijing holdouts, benchmark first-min-row W2 policy",
+                    "note": protocol["note"], "preprocessing": data.normalization}
     finally:
         student.train(previous)

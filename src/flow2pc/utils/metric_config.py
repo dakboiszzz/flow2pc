@@ -107,7 +107,7 @@ def prepare(raw):
     exp = ExperimentConfig(teacher=t, dataset=d, student=st, training=settings,
                            evaluation=c.get('evaluation', {}), wandb=c.get('wandb', {}))
     if name in ('mfm', 'mmfm'):
-        from flow2pc.utils.mfm_config import validate_config
+        from flow2pc.utils.mfm_mmfm_config import validate_config
         validate_config(exp)
     return stage, exp
 

@@ -21,10 +21,10 @@ GEOPATH = (RUN / f"checkpoints/lidar/{RUN_ID}/geopath_model/epoch=22-step=805.ck
 RUNTIME_FILES = (
     "src/flow2pc/pretrain/models/mfm/lidar_legacy_compat.py",
     "src/flow2pc/pretrain/models/mfm/checkpoint_adapter.py",
-    "src/flow2pc/utils/mfm_config.py",
+    "src/flow2pc/utils/mfm_mmfm_config.py",
     "src/flow2pc/data/mfm_snapshots.py",
     "src/flow2pc/distill/runner.py",
-    "src/flow2pc/distill/direct_sampling.py",
+    "src/flow2pc/distill/mfm_mmfm_direct_sampling.py",
     "src/flow2pc/evaluation/metric_flow.py",
 )
 
