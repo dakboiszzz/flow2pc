@@ -32,7 +32,8 @@ model:
       flow_weight_decay: 1.0e-05
 data:
   name: mfm_snapshots
-  root: data/cell_tracking/seed42
+  # Exact ten-point subsets recorded by the ALI teacher manifest.
+  root: data/cell_tracking_ali10/cell_tracking/seed42
   params:
     profile: cell_tracking
 training:

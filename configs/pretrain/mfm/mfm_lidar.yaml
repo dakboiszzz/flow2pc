@@ -3,7 +3,22 @@ seed: 42
 model:
   name: mfm
   params:
-    config_path: configs/pretrain/mfm/native/mfm_lidar_source.yaml
+    native:
+      accelerator: gpu
+      devices:
+      - 0
+      data_type: lidar
+      data_name: lidar
+      dim: 3
+      whiten: true
+      t_exclude: []
+      velocity_metric: land
+      gammas:
+      - 0.125
+      rho: 0.001
+      mfm: true
+      seeds:
+      - 42
 data:
   name: lidar
   root: data/lidar

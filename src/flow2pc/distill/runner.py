@@ -373,19 +373,29 @@ def _run_ali(config):
 
 
 METRIC_FIELDS = ["step", "loss", "velocity_mse", "gradient_norm", "validation_loss"]
+SOURCE_NLL_FIELDS = [
+    "step", "loss", "velocity_mse", "source_nll_per_dimension", "gradient_norm",
+    "validation_loss", "validation_training_objective", "validation_velocity_mse",
+    "validation_source_nll_per_dimension",
+]
+DIRECT_FIELDS = [
+    "step", "loss", "velocity_mse", "observed_nll_per_dimension", "observed_nll_time_index",
+    "gradient_norm", "validation_loss", "validation_velocity_mse", "selection_score",
+]
 
 
-def metrics_path(output):
-    """Preserve legacy CSVs and append only to a matching velocity-only schema."""
+def metrics_path(output, fields=None):
+    """Preserve legacy CSVs and append only to the requested matching schema."""
+    fields = METRIC_FIELDS if fields is None else fields
     path = output / "metrics.csv"
     if path.exists() and path.stat().st_size:
         with path.open(newline="") as stream:
             header = next(csv.reader(stream))
-        if "source_nll_per_dimension" in header:
+        if "source_nll_per_dimension" in header and header != fields:
             path = output / "metrics_velocity.csv"
     if path.exists() and path.stat().st_size:
         with path.open(newline="") as stream:
-            if next(csv.reader(stream)) != METRIC_FIELDS:
+            if next(csv.reader(stream)) != fields:
                 raise ValueError(f"Incompatible metrics header: {path}")
     return path
 
@@ -404,6 +414,24 @@ def _json(value):
     return value
 
 
+def _checkout_runtime_identity():
+    """Bind new jobs to shared execution code; never rewrite old identities."""
+    from flow2pc.utils.paths import REPO_ROOT
+
+    names = (
+        "main.py", "src/flow2pc/distill/runner.py",
+        "src/flow2pc/distill/sampling.py", "src/flow2pc/distill/student.py",
+        "src/flow2pc/distill/mfm_rollout_validation.py",
+        "src/flow2pc/distill/mmfm_rollout_validation.py",
+        "src/flow2pc/distill/observed_nll.py", "src/flow2pc/distill/direct_sampling.py",
+        "src/flow2pc/evaluation/metric_flow.py", "src/flow2pc/evaluation/mfm_cell_tracking.py",
+        "src/flow2pc/utils/mfm_config.py", "src/flow2pc/pc/hclt_pc.py",
+        "src/flow2pc/pc/gaussian_pc.py", "scripts/mmfm/distill_main_results.py",
+        "scripts/mfm/distill_main_results.py",
+    )
+    return {name: sha256(REPO_ROOT / name) for name in names}
+
+
 def _identity(teacher, data):
     if teacher.metadata.get("method") == "mmfm":
         return {
@@ -412,8 +440,9 @@ def _identity(teacher, data):
             "normalization": data.normalization, "heldout": data.heldout_indices,
             "times": data.times.tolist(), "matcher": teacher.metadata["matcher"],
             "query_protocol": teacher.metadata["query_protocol"],
+            "checkout_runtime_sha256": _checkout_runtime_identity(),
         }
-    return {
+    result = {
         "flow": teacher.metadata["flow_sha256"],
         "geopath": teacher.metadata["geopath_sha256"],
         "data": data.source_info["snapshots_sha256"],
@@ -421,6 +450,17 @@ def _identity(teacher, data):
         "normalization": data.normalization,
         "heldout": data.heldout_indices,
     }
+    if "source_compatibility" in teacher.metadata:
+        result["source_compatibility"] = teacher.metadata["source_compatibility"]
+    if (data.source_info.get("profile") == "cell_tracking"
+            or teacher.metadata.get("source_compatibility", {}).get("mode") in (
+                "st_fold1_seed42_reviewed_v1", "st_fold2_reviewed_v1", "arch_seed42_legacy_v1",
+                "sphere_seed42_legacy_v1", "lidar_seed42_legacy_v1")):
+        result["checkout_runtime_sha256"] = _checkout_runtime_identity()
+    if "native_single_cell_provenance" in teacher.metadata:
+        result["native_single_cell_provenance"] = teacher.metadata["native_single_cell_provenance"]
+        result["model_times"] = data.times.tolist()
+    return result
 
 
 def _rng():
@@ -445,6 +485,9 @@ def load_resources(config, device):
     if config.teacher["name"] == "mmfm":
         from flow2pc.pretrain.models.mmfm.adapter import load_teacher, load_teacher_data
 
+        expected = config.teacher.get("options", {}).get("checkpoint_sha256")
+        if expected and sha256(config.teacher["checkpoint_path"]) != expected:
+            raise ValueError("MMFM teacher checkpoint changed since configuration preparation")
         teacher = load_teacher({**config.teacher.get("options", {}),
                                 "checkpoint_path": config.teacher["checkpoint_path"],
                                 "dataset": config.dataset["name"]}, device)
@@ -457,7 +500,61 @@ def load_resources(config, device):
         "checkpoint_path": config.teacher["checkpoint_path"],
         "dataset": config.dataset["name"],
     }
-    teacher = load_mfm_teacher(teacher_options, device)
+    compatibility = teacher_options.pop("source_compatibility", None)
+    legacy_arch_compatibility = teacher_options.pop("legacy_arch_compatibility", None)
+    legacy_sphere_compatibility = teacher_options.pop("legacy_sphere_compatibility", None)
+    legacy_lidar_compatibility = teacher_options.pop("legacy_lidar_compatibility", None)
+    native_provenance = teacher_options.pop("native_single_cell_provenance", None)
+    if compatibility and native_provenance:
+        raise ValueError("Cannot combine snapshot and native teacher provenance modes")
+    if legacy_arch_compatibility is not None and compatibility != "arch_seed42_legacy_v1":
+        raise ValueError("Legacy Arch checkpoint metadata requires arch_seed42_legacy_v1 compatibility")
+    if legacy_sphere_compatibility is not None and compatibility != "sphere_seed42_legacy_v1":
+        raise ValueError("Legacy Sphere checkpoint metadata requires sphere_seed42_legacy_v1 compatibility")
+    if legacy_lidar_compatibility is not None and compatibility != "lidar_seed42_legacy_v1":
+        raise ValueError("Legacy LiDAR checkpoint metadata requires lidar_seed42_legacy_v1 compatibility")
+    if native_provenance is not None:
+        from flow2pc.distill.native_single_cell import verify_inputs
+
+        if config.dataset["name"] != native_provenance.get("family"):
+            raise ValueError("Native single-cell data family differs from teacher provenance")
+        verify_inputs(teacher_options, config.dataset.get("data_dir"), seed, native_provenance)
+    if compatibility:
+        if config.dataset["name"] != "mfm_snapshots":
+            raise ValueError("Unsupported MFM source compatibility mode or dataset")
+        if compatibility == "arch_seed42_legacy_v1":
+            if legacy_arch_compatibility is None:
+                raise ValueError("Legacy Arch compatibility record is missing")
+            from flow2pc.pretrain.models.mfm.arch_legacy_compat import load_teacher as load_compatible
+
+            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
+                                      legacy_arch_compatibility, device)
+        elif compatibility == "sphere_seed42_legacy_v1":
+            if legacy_sphere_compatibility is None:
+                raise ValueError("Legacy Sphere compatibility record is missing")
+            from flow2pc.pretrain.models.mfm.sphere_legacy_compat import load_teacher as load_compatible
+
+            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
+                                      legacy_sphere_compatibility, device)
+        elif compatibility == "lidar_seed42_legacy_v1":
+            if legacy_lidar_compatibility is None:
+                raise ValueError("Legacy LiDAR compatibility record is missing")
+            from flow2pc.pretrain.models.mfm.lidar_legacy_compat import load_teacher as load_compatible
+
+            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
+                                      legacy_lidar_compatibility, device)
+        elif compatibility == "gom_seed42_reviewed_v1":
+            from flow2pc.pretrain.models.mfm.gom_seed42_compat import load_teacher as load_compatible
+        elif compatibility == "st_fold2_reviewed_v1":
+            from flow2pc.pretrain.models.mfm.st_fold2_compat import load_teacher as load_compatible
+        elif compatibility == "st_fold1_seed42_reviewed_v1":
+            from flow2pc.pretrain.models.mfm.st_fold1_compat import load_teacher as load_compatible
+        else:
+            raise ValueError("Unsupported MFM source compatibility mode")
+        if compatibility not in ("arch_seed42_legacy_v1", "sphere_seed42_legacy_v1", "lidar_seed42_legacy_v1"):
+            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"), device)
+    else:
+        teacher = load_mfm_teacher(teacher_options, device)
     data_options = {
         **config.dataset.get("options", {}),
         "name": config.dataset["name"],
@@ -467,6 +564,10 @@ def load_resources(config, device):
     if config.dataset.get("data_dir") is not None:
         data_options["data_dir"] = config.dataset["data_dir"]
     data = load_dataset(data_options, {"teacher_metadata": teacher.metadata})
+    if native_provenance is not None:
+        from flow2pc.distill.native_single_cell import verify_loaded
+
+        verify_loaded(teacher, data, native_provenance)
     return teacher, data
 
 
@@ -477,6 +578,13 @@ def _run_metric(config):
     is_mmfm = config.teacher["name"] == "mmfm"
     sample_batch = sample_mmfm_batch if is_mmfm else sample_mfm_batch
     training = config.training
+    observed_objective = training.get("objective") == "velocity_observed_nll"
+    if training.get("query_sampler", "method_path") == "teacher_ode":
+        from functools import partial
+        from flow2pc.distill.sampling import sample_teacher_ode_batch
+
+        sample_batch = partial(sample_teacher_ode_batch,
+                               ode_substeps=training.get("query_ode_substeps", 16))
     seed = int(training.get("seed", 42))
     random.seed(seed)
     np.random.seed(seed)
@@ -499,10 +607,44 @@ def _run_metric(config):
     if output.exists() and any(output.iterdir()) and not resume_path:
         raise FileExistsError(f"Refusing to overwrite nonempty run: {output}")
     teacher, data = load_resources(config, device)
+    if not is_mmfm and (observed_objective or training.get("selection_metric", "velocity_mse") in ("teacher_rollout", "velocity_source_nll")):
+        # The geopath is part of the frozen teacher used to draw query points.
+        teacher.path_sampler.network.eval().requires_grad_(False)
     identity = _identity(teacher, data)
     validation_protocol = {"version": 2, "scope": validation_scope(data, training),
                            "heldout_indices": list(data.heldout_indices),
                            "selection": "velocity_MSE_only"}
+    if training.get("query_sampler") == "teacher_ode":
+        validation_protocol.update(query_sampler="teacher_ode", query_solver="rk4",
+                                   query_ode_substeps=training.get("query_ode_substeps", 16),
+                                   query_origin="earliest_observed_empirical_rows",
+                                   query_time="uniform_model_time_shared_per_batch_clipped_1e-5")
+    if training.get("selection_metric") == "velocity_source_nll":
+        validation_protocol = {"version": 1, "selection": "velocity_source_nll",
+            "velocity": "observed-row teacher-query validation MSE",
+            "source_nll": "full observed initial validation marginal, mean per dimension",
+            "weight": training.get("selection_nll_weight", training["source_nll_weight"]),
+            "training_weight": training["source_nll_weight"], "model_time": float(data.times[0]),
+            "note": "Student validation loss; not an independent test"}
+    if training.get("selection_metric", "velocity_mse") == "teacher_rollout":
+        if is_mmfm:
+            from flow2pc.distill.mmfm_rollout_validation import validation_protocol as rollout_protocol
+            validation_protocol = rollout_protocol(data, teacher, config.evaluation)
+        else:
+            from flow2pc.distill.mfm_rollout_validation import validation_protocol as rollout_protocol
+            if training.get("rollout_protocol") == "cell_tracking_full_mask":
+                validation_protocol = rollout_protocol(data, teacher, cell_tracking_full_mask=True)
+            else:
+                validation_protocol = rollout_protocol(data, teacher)
+    if training.get("selection_metric") in ("direct_w1", "direct_w2"):
+        if dataset_tag(data) == "gom":
+            from flow2pc.distill.gom_direct import validation_protocol as direct_protocol
+        elif training["selection_metric"] == "direct_w2":
+            from flow2pc.distill.beijing_direct import validation_protocol as direct_protocol
+        else:
+            from flow2pc.distill.direct_sampling import validation_protocol as direct_protocol
+
+        validation_protocol = direct_protocol(data, teacher, training, config.evaluation)
     checkpoint = (
         torch.load(resume_path, map_location="cpu", weights_only=False)
         if resume_path
@@ -524,7 +666,8 @@ def _run_metric(config):
         else student_config(config.student, data, seed)
     )
     student = build_student_from_config(model_config).to(device)
-    if not checkpoint and data.source_info.get("format") == "mfm_snapshots_v1":
+    if not checkpoint and (data.source_info.get("format") == "mfm_snapshots_v1"
+                           or training.get("source_initialization", "legacy") == "empirical"):
         from flow2pc.distill.student import initialize_snapshot_source
 
         initialize_snapshot_source(
@@ -533,12 +676,22 @@ def _run_metric(config):
     optimizer = torch.optim.AdamW(
         student.parameters(), lr=float(training.get("lr", 0.001))
     )
+    observed_rng = torch.Generator().manual_seed(seed + 30000) if observed_objective else None
     start, best = 0, math.inf
+    best_step = None
     if checkpoint:
         student.load_state_dict(checkpoint["state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         start, best = checkpoint["step"], checkpoint["best_validation_loss"]
+        best_step = checkpoint.get("best_step")
+        if training.get("selection_metric") in ("direct_w1", "direct_w2") and math.isfinite(best):
+            if type(best_step) is not int or not 1 <= best_step <= start:
+                raise ValueError("Direct-W1 resume has invalid selected-checkpoint step")
         _restore_rng(checkpoint["rng"])
+        if observed_rng is not None:
+            if "observed_nll_rng" not in checkpoint:
+                raise ValueError("Observed-NLL resume checkpoint has no dedicated RNG state")
+            observed_rng.set_state(checkpoint["observed_nll_rng"].cpu())
     total = int(training.get("steps", 20000))
     if start >= total:
         raise ValueError("steps must exceed the resumed checkpoint step")
@@ -598,9 +751,14 @@ def _run_metric(config):
                 "training_config": asdict(config),
                 "teacher_metadata": teacher.metadata,
                 "data_manifest": manifest,
+                **({"observed_nll_rng": observed_rng.get_state()} if observed_rng is not None else {}),
+                **({"best_step": best_step} if validation_protocol["selection"] in ("direct_w1", "direct_w2") else {}),
             }, temporary)
 
-    log_path = metrics_path(output)
+    metric_fields = SOURCE_NLL_FIELDS if validation_protocol["selection"] == "velocity_source_nll" else METRIC_FIELDS
+    if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
+        metric_fields = DIRECT_FIELDS
+    log_path = metrics_path(output, metric_fields)
     needs_header = not log_path.exists() or log_path.stat().st_size == 0
     batch = int(training.get("batch_size", 128))
     try:
@@ -610,7 +768,7 @@ def _run_metric(config):
         with log_path.open("a", newline="") as stream:
             writer = csv.DictWriter(
                 stream,
-                fieldnames=METRIC_FIELDS,
+                fieldnames=metric_fields,
             )
             if needs_header:
                 writer.writeheader()
@@ -618,8 +776,26 @@ def _run_metric(config):
                 student.train()
                 optimizer.zero_grad(set_to_none=True)
                 query = sample_batch(teacher, data, batch, device)
-                loss = velocity_mse(student, teacher, query)
-                components = {"velocity_mse": loss.detach().item()}
+                velocity_loss = velocity_mse(student, teacher, query)
+                components = {"velocity_mse": velocity_loss.detach().item()}
+                loss = velocity_loss
+                if observed_objective:
+                    components.update(observed_nll_per_dimension=None, observed_nll_time_index=None)
+                    if training["observed_nll_weight"] > 0:
+                        from flow2pc.distill.observed_nll import training_observed_nll
+
+                        density_loss, density_index = training_observed_nll(
+                            student, data, batch, device, observed_rng)
+                        loss = loss + training["observed_nll_weight"] * density_loss
+                        components.update(observed_nll_per_dimension=float(density_loss.detach()),
+                                          observed_nll_time_index=density_index)
+                if validation_protocol["selection"] == "velocity_source_nll":
+                    from flow2pc.distill.source_nll import training_source_nll
+                    source_nll = training_source_nll(student, data, batch, device)
+                    loss = loss + training["source_nll_weight"] * source_nll
+                    components["source_nll_per_dimension"] = source_nll.detach().item()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Nonfinite combined distillation loss")
                 loss.backward()
                 norm = torch.nn.utils.clip_grad_norm_(
                     student.parameters(),
@@ -628,6 +804,10 @@ def _run_metric(config):
                 )
                 optimizer.step()
                 validation = None
+                validation_velocity = None
+                validation_source_nll = None
+                validation_training_objective = None
+                selection_score = None
                 if (
                     step == 1
                     or step % int(training.get("validate_every", 1000)) == 0
@@ -636,8 +816,47 @@ def _run_metric(config):
                     student.eval()
                     validation = validate_metric(student, teacher, data, training,
                                                  device, sample_batch)
-                    if validation < best:
-                        best = validation
+                    validation_velocity = validation
+                    if validation_protocol["selection"] == "velocity_source_nll":
+                        from flow2pc.distill.source_nll import validation_source_nll as source_score
+                        validation_source_nll = source_score(student, data, batch, device)
+                        validation_training_objective = validation_velocity + training["source_nll_weight"] * validation_source_nll
+                        validation = validation_velocity + validation_protocol["weight"] * validation_source_nll
+                        if not math.isfinite(validation) or not math.isfinite(validation_training_objective):
+                            raise FloatingPointError("Nonfinite combined validation loss")
+                        logger.log({"selection_score": validation, "step": step})
+                    selection_score = validation
+                    if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
+                        if dataset_tag(data) == "gom":
+                            from flow2pc.distill.gom_direct import validate_direct
+                        elif validation_protocol["selection"] == "direct_w2":
+                            from flow2pc.distill.beijing_direct import validate_direct
+                        else:
+                            from flow2pc.distill.direct_sampling import validate_direct
+
+                        selection_score, direct_report = validate_direct(student, data, validation_protocol, device)
+                        atomic_json(output / "validation_direct.json", {
+                            "checkpoint_step": step, "selection_score": selection_score,
+                            "protocol": validation_protocol, **direct_report,
+                        })
+                        logger.log({"selection_score": selection_score, "step": step})
+                    if validation_protocol["selection"] == "teacher_rollout_metric":
+                        if is_mmfm:
+                            from flow2pc.distill.mmfm_rollout_validation import validate_rollout
+                        else:
+                            from flow2pc.distill.mfm_rollout_validation import validate_rollout
+
+                        selection_score, per_time = validate_rollout(
+                            student, data, validation_protocol, device, batch)
+                        atomic_json(output / "validation_rollout.json", {
+                            "checkpoint_step": step, "selection_score": selection_score,
+                            "velocity_mse": validation, "per_time": per_time,
+                            "protocol": validation_protocol,
+                        })
+                        logger.log({"selection_score": selection_score, "step": step})
+                    if selection_score < best:
+                        best = selection_score
+                        best_step = step
                         save("best.pt", step)
                     if training.get("validation_population_metrics", True):
                         scope = validation_scope(data, training)
@@ -660,8 +879,12 @@ def _run_metric(config):
                         **components,
                         "gradient_norm": float(norm),
                         "validation_loss": validation,
+                        "validation_training_objective": validation_training_objective,
+                        "validation_velocity_mse": validation_velocity,
+                        "validation_source_nll_per_dimension": validation_source_nll,
+                        "selection_score": selection_score,
                     }
-                    writer.writerow(row)
+                    writer.writerow({key: row.get(key) for key in metric_fields})
                     stream.flush()
                     logger.log({k: v for k, v in row.items() if v is not None})
                     print(
@@ -681,13 +904,48 @@ def _run_metric(config):
             if selected["identity"] != identity:
                 raise ValueError("Selected student has a different teacher/data identity")
             student.load_state_dict(selected["state_dict"], strict=True)
-            report = evaluate(student, teacher, data, config.evaluation, device, output)
+            if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
+                if dataset_tag(data) == "gom":
+                    from flow2pc.distill.gom_direct import compare_full
+                elif validation_protocol["selection"] == "direct_w2":
+                    from flow2pc.distill.beijing_direct import compare_full
+                else:
+                    from flow2pc.distill.direct_sampling import compare_full
+
+                report = compare_full(student, teacher, data, validation_protocol, identity,
+                                      config.evaluation, device, output)
+                report["checkpoint_sha256"] = sha256(selected_path)
+                report["best_selection_score"] = selected["best_validation_loss"]
+                metric = "w2" if validation_protocol["selection"] == "direct_w2" else "w1"
+                logger.log({f"eval/direct_pc_{metric}": report["student_direct"][f"mean_{metric}"],
+                            f"eval/direct_pc_{metric}_std": report["student_direct"][f"std_{metric}"],
+                            f"eval/teacher_ode_{metric}": report["teacher"][metric],
+                            "eval/student_minus_teacher": report["student_minus_teacher"]})
+            else:
+                report = evaluate(student, teacher, data, config.evaluation, device, output)
+                report["protocol"]["student_selection"] = validation_protocol["selection"]
+            report["selection_protocol"] = validation_protocol
+            if validation_protocol["selection"] == "teacher_rollout_metric":
+                if is_mmfm:
+                    from flow2pc.distill.mmfm_rollout_validation import validate_rollout
+                else:
+                    from flow2pc.distill.mfm_rollout_validation import validate_rollout
+
+                student_score, student_points = validate_rollout(student, data, validation_protocol, device, batch)
+                teacher_score, teacher_points = validate_rollout(teacher, data, validation_protocol, device, batch)
+                report["teacher_protocol_validation"] = {
+                    "student": {"mean": student_score, "per_time": student_points},
+                    "teacher": {"mean": teacher_score, "per_time": teacher_points},
+                    "protocol": validation_protocol,
+                }
             report.update(checkpoint_step=selected["step"], checkpoint=str(selected_path.resolve()))
             log_population_metrics(logger, report, output=output)
             (output / "evaluation.json").write_text(
                 json.dumps(report, indent=2, allow_nan=False) + "\n"
             )
-        atomic_json(output / "status.json", {"status": "complete", "best_validation_loss": best})
+        atomic_json(output / "status.json", {"status": "complete", "best_validation_loss": best,
+                                            "best_selection_score": best,
+                                            "selection_protocol": validation_protocol})
     except BaseException as error:
         atomic_json(output / "status.json", {"status": "failed", "error": str(error)})
         logger.close(failed=True)

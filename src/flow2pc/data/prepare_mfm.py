@@ -15,10 +15,19 @@ def main():
     parser.add_argument("--catalog-root", type=Path, default=DATA_ROOT)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--source-root", type=Path, default=MFM_PRETRAIN_ROOT)
+    parser.add_argument("--multi-heldout-index", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--cite-heldout-index", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--st-heldout-index", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--eb-heldout-index", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--knot-samples-per-time", type=int)
     args = parser.parse_args()
     print(prepare_dataset(
         args.profile, args.data_root, args.seed, args.source_root,
-        catalog_root=args.catalog_root,
+        catalog_root=args.catalog_root, multi_heldout_index=args.multi_heldout_index,
+        cite_heldout_index=args.cite_heldout_index,
+        st_heldout_index=args.st_heldout_index,
+        eb_heldout_index=args.eb_heldout_index,
+        knot_samples_per_time=args.knot_samples_per_time,
     ))
 
 

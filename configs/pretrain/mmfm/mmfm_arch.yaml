@@ -21,6 +21,11 @@ output:
   dir: outputs/mmfm/arch/pretrain
 evaluation:
   enabled: true
+  samples: 0  # Use all source and reference samples.
+  solver: euler_fixed
+  ode_substeps: 100  # Per observation interval.
+  time_indices: [1]  # Held-out Arch marginal.
+  seed: 1234
 wandb:
   project: flow2pc
   mode: online

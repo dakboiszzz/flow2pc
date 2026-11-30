@@ -24,7 +24,7 @@ model:
     r3gan_gamma: 1.0
 data:
   name: lidar
-  root: ${FLOW2PC_MFM_DATA_ROOT}/prepared/lidar/seed42
+  root: ${FLOW2PC_MFM_DATA_ROOT}/lidar/seed42
   params: {}
 training:
   protocol: endpoints

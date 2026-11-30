@@ -32,7 +32,7 @@ model:
       flow_weight_decay: 1.0e-05
 data:
   name: mfm_snapshots
-  root: data/knot_240/knot/seed42
+  root: data/knot/seed42
   params:
     profile: knot
 training:

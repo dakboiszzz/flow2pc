@@ -21,6 +21,8 @@ output:
   dir: outputs/mmfm/knot/pretrain
 evaluation:
   enabled: true
+  solver: euler_fixed
+  ode_substeps: 100
 wandb:
   project: flow2pc
   mode: online

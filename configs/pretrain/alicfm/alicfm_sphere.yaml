@@ -24,7 +24,7 @@ model:
     r3gan_gamma: 1.0
 data:
   name: sphere
-  root: ${FLOW2PC_MFM_DATA_ROOT}/prepared/sphere/seed42
+  root: ${FLOW2PC_MFM_DATA_ROOT}/sphere/seed42
   params: {}
 training:
   protocol: endpoints

@@ -226,6 +226,16 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
     batched; transport is solved on the full pairwise cost matrix.
     """
     run_dir = Path(run_dir).expanduser().resolve()
+    pair = json.loads((run_dir / "teacher_pair.json").read_text())
+    if pair["binding"]["profile"] == "beijing":
+        from flow2pc.evaluation.mfm_beijing import evaluate_run as evaluate_beijing
+
+        return evaluate_beijing(run_dir, device=device, force=force)
+    if pair["binding"]["profile"] == "cell_tracking":
+        from flow2pc.evaluation.mfm_cell_tracking import evaluate_run as evaluate_tracking
+
+        return evaluate_tracking(run_dir, device=device, batch_size=batch_size,
+                                 steps=steps, force=force, render_plots=render_plots)
     destination = run_dir / "eval" / "test_emd.json"
     if destination.exists() and not force:
         cached = json.loads(destination.read_text())
@@ -243,6 +253,7 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
                              ("gom_ground_truth_simulated_trajectories.png" not in cached.get("images", []) or
                               not (run_dir / "gom_ground_truth_simulated_trajectories.png").is_file()))
         if (cached.get("format") == "mfm_snapshot_test_emd_v2" and
+                (cached.get("profile") != "gom" or cached.get("rollout_source") == "initial_marginal") and
                 cached.get("metric") == ("uniform_mass_euclidean_w2" if cached.get("profile") == "beijing" else "uniform_mass_euclidean_w1") and
                 cached.get("steps_per_interval") == steps and
                 cached.get("rollout_batch_size") == batch_size and
@@ -272,7 +283,8 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
     images = []
     order = 2 if binding["profile"] == "beijing" else 1
     for index in data.heldout_indices:
-        previous = max(i for i in binding["observed_indices"] if i < index)
+        previous = (0 if binding["profile"] == "gom" else
+                    max(i for i in binding["observed_indices"] if i < index))
         source = data.marginals[previous]
         target = data.test_marginals[index]
         left, right = float(times[previous]), float(times[index])
@@ -280,11 +292,13 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
         with torch.no_grad():
             for chunk in source.split(batch_size):
                 state = chunk.to(device)
-                for step in range(steps):
-                    time = left + (right - left) * step / steps
-                    state = state + (right - left) / steps * teacher.velocity(state, time)
-                    if not torch.isfinite(state).all():
-                        raise FloatingPointError(f"Nonfinite MFM rollout at holdout {index}")
+                boundaries = times[previous:index + 1] if binding["profile"] == "gom" else [left, right]
+                for start, end in zip(boundaries[:-1], boundaries[1:]):
+                    for step in range(steps):
+                        time = start + (end - start) * step / steps
+                        state = state + (end - start) / steps * teacher.velocity(state, time)
+                        if not torch.isfinite(state).all():
+                            raise FloatingPointError(f"Nonfinite MFM rollout at holdout {index}")
                 predictions.append(state.cpu())
         prediction = torch.cat(predictions)
         print(f"{binding['profile']} holdout {index}: exact EMD over {len(prediction)} × {len(target)} points", flush=True)
@@ -346,6 +360,8 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
               "mean_distance_from_sphere": float(np.mean([item["mean_distance_from_sphere"] for item in results.values()])) if binding["profile"] == "sphere" and results else None,
               "test_EMD": float(np.mean([item["test_EMD"] for item in results.values()])) if results else None,
               "test_EMD_raw": float(np.mean([item["test_EMD_raw"] for item in results.values()])) if results else None}
+    if binding["profile"] == "gom":
+        report["rollout_source"] = "initial_marginal"
     if binding["profile"] == "beijing":
         report["plot_protocol"] = {"solver": "dopri5", "tolerance": 1e-5,
                                    "batch_size": 128, "max_nfe": 50000,
@@ -380,6 +396,10 @@ def publish_wandb(run_dir, report):
     try:
         metrics = {"test_EMD": report["test_EMD"],
                    "test_EMD_raw": report["test_EMD_raw"]}
+        if report.get("format") == "mfm_cell_tracking_full_mask_v1":
+            metrics["cell_tracking/full_mask_mean_w1"] = report["mean_w1"]
+            for row in report["per_frame"]:
+                metrics[f"cell_tracking/full_mask_w1_frame_{row['index']}"] = row["w1"]
         if report["mean_distance_from_sphere"] is not None:
             metrics["mean_distance_from_sphere"] = report["mean_distance_from_sphere"]
         for index, entry in report["holdouts"].items():
@@ -391,7 +411,8 @@ def publish_wandb(run_dir, report):
                    "gom_trajectories" if filename == "gom_ground_truth_simulated_trajectories.png" else
                    "teacher_marginals" if filename == "teacher_ode_marginals.png" else
                    "teacher_quantiles" if filename == "teacher_quantiles.png" else
-                   "teacher_overlay" if filename == "teacher_overlay.png" else
+                   "teacher_centroids" if filename == "teacher_centroids_six_frames.png" else
+                   "teacher_overlay" if filename in ("teacher_overlay.png", "teacher_overlay_six_frames.png") else
                    f"sphere_interpolant_view_{number}")
             metrics[key] = wandb.Image(str(run_dir / filename))
         run.log({key: value for key, value in metrics.items() if value is not None})

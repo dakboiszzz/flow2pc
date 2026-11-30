@@ -21,6 +21,9 @@ output:
   dir: outputs/mmfm/lidar/pretrain
 evaluation:
   enabled: true
+  # Native MFM LiDAR visualization uses the validation source and 100 Euler steps.
+  solver: euler_fixed
+  ode_substeps: 100
 wandb:
   project: flow2pc
   mode: online
