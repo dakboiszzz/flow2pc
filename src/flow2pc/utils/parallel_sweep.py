@@ -1,6 +1,8 @@
 """Torch-free independent-worker queue with GPU and filesystem admission guards."""
 
 import errno
+import fcntl
+import json
 import os
 import shutil
 import signal
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from pathlib import Path
 
 import yaml
 
@@ -165,3 +168,70 @@ class ParallelSweep:
                      "failed" if any(r.status in ("failed", "blocked") for r in self.runs) else "complete")
             self.write_report(state)
         return 130 if self.interrupted else int(any(r.status in ("failed", "blocked") for r in self.runs))
+
+
+def _budget_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
+class BudgetedSweep(ParallelSweep):
+    """Optional shared GPU-7 admission lock, allocator limits and VRAM guard."""
+
+    def environment(self, device):
+        env = super().environment(device)
+        budget = getattr(self.args, "gpu_memory_budget_gb", None)
+        if budget is not None:
+            from flow2pc.utils.gpu_budget import worker_allocation_bytes
+
+            env.update(
+                FLOW2PC_CUDA_MEMORY_LIMIT_BYTES=str(worker_allocation_bytes(budget, self.args.workers_per_gpu)),
+                FLOW2PC_CUDA_TOTAL_BUDGET_BYTES=str(int(budget * 10**9)),
+                FLOW2PC_BUDGET_GPU_UUID=device["uuid"],
+            )
+        return env
+
+    def run(self, devices, lock):
+        budget = getattr(self.args, "gpu_memory_budget_gb", None)
+        if budget is None:
+            return super().run(devices, lock)
+        if devices != ["7"]:
+            raise ValueError("Budgeted runs are restricted to physical GPU 7")
+        from flow2pc.utils.gpu_budget import process_memory_bytes
+
+        # One budgeted controller at a time, even with different output roots.
+        with Path(f"/tmp/flow2pc-gpu7-budget-{os.getuid()}.lock").open("a") as gpu_lock:
+            try:
+                fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("Another GPU-7 budgeted controller or its workers is active") from error
+            original = self.inventory
+            peak = 0
+
+            def guarded_inventory():
+                nonlocal peak
+                inventory = original()
+                used = process_memory_bytes(inventory["7"]["uuid"],
+                                            {w["process"].pid for w in self.active})
+                if used > peak:
+                    peak = used
+                    _budget_json(self.args.output_root / "_launcher/memory_budget.json", {
+                        "physical_gpu": 7, "budget_bytes": int(budget * 10**9),
+                        "peak_observed_worker_bytes": peak,
+                        "note": "Process VRAM polled every queue cycle; no hardware isolation",
+                    })
+                if used >= budget * 10**9:
+                    # ValueError exits the queue and stops only its own workers.
+                    raise ValueError("GPU-7 worker VRAM reached the declared budget; stopping this controller's workers")
+                return inventory
+
+            self.inventory = guarded_inventory
+            old_fds = getattr(self.args, "worker_lock_fds", ())
+            self.args.worker_lock_fds = (*old_fds, gpu_lock.fileno())
+            try:
+                return super().run(devices, lock)
+            finally:
+                self.inventory = original
+                self.args.worker_lock_fds = old_fds

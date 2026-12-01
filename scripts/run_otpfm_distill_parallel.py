@@ -26,7 +26,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
 
 from flow2pc.utils.config import load_config  # noqa: E402
-from flow2pc.utils.parallel_sweep import ParallelSweep  # noqa: E402
+# Preserve the historical base-class export used by launcher contract tests.
+from flow2pc.utils.parallel_sweep import BudgetedSweep, ParallelSweep as ParallelSweep  # noqa: E402
 from flow2pc.distill.otpfm_compat import compatible_implementation  # noqa: E402
 from flow2pc.data.restore import resolve_data_root  # noqa: E402
 from run_alicfm_checks import atomic_json, gpu_inventory, selected_devices  # noqa: E402
@@ -225,7 +226,7 @@ def archive_incomplete(run):
         print(f"Preserved incomplete output: {destination}", flush=True)
 
 
-class DistillationQueue(ParallelSweep):
+class DistillationQueue(BudgetedSweep):
     def launch(self, task, device, inventory, lock):
         # The shared pretrain queue labels saved-checkpoint retries 'evaluate'.
         # A distill resume already reloads its checkpoint, finishes any remaining

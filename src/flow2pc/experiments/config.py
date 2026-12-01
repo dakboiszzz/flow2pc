@@ -36,8 +36,9 @@ def resolve(raw, base):
         selection["pinned_checkpoint"] = resolve_path(selection["pinned_checkpoint"], base, "selection.pinned_checkpoint")
     if selection.setdefault("metric", "auto") not in (
         "auto", "student_ode_emd_heldout", "student_ode_emd_mean", "validation_selection_score",
+        "validation_objective",
     ):
-        raise ValueError("Select by saved validation_selection_score or student ODE W1 EMD")
+        raise ValueError("Select by saved validation_selection_score, validation_objective or student ODE W1 EMD")
     raw.setdefault("device", "cpu")
     if not isinstance(raw["device"], str):
         raise ValueError("device must be a device string")

@@ -284,9 +284,20 @@ def test_selected_student_evaluation_restores_shared_weights_and_rejects_wrong_t
     restored, step = _load_student(path, teacher, dataset, "cpu")
     assert step == 7 and not restored.training
     assert all(torch.equal(original.state_dict()[k], value) for k, value in restored.state_dict().items())
+    last = tmp_path / "last.pt"
+    torch.save({**payload, "step": 9}, last)
+    with pytest.raises(ValueError, match="selected best"):
+        _load_student(last, teacher, dataset, "cpu")
+    restored_last, last_step = _load_student(last, teacher, dataset, "cpu", expected_step=9)
+    assert last_step == 9 and not restored_last.training
+    assert all(torch.equal(original.state_dict()[k], value) for k, value in restored_last.state_dict().items())
+    with pytest.raises(ValueError, match="pinned step"):
+        _load_student(last, teacher, dataset, "cpu", expected_step=8)
     teacher.manifest["checkpoint_sha256"] = "another-teacher"
     with pytest.raises(ValueError, match="another teacher"):
         _load_student(path, teacher, dataset, "cpu")
+    with pytest.raises(ValueError, match="another teacher"):
+        _load_student(last, teacher, dataset, "cpu", expected_step=9)
 
 
 def test_population_ode_uses_existing_teacher_ode_hook_without_clipping_time():

@@ -74,6 +74,29 @@ def validation_contract(binding):
     }
 
 
+def objective_contract(binding, state):
+    """Verify signed MSE + lambda*NLL scores, without loading student weights."""
+    settings = binding.get("settings", {})
+    if (settings.get("checkpoint_selection") != "validation_objective"
+            or state.get("checkpoint_selection") != "validation_objective"):
+        raise ValueError("validation_objective requires explicit combined-loss selection metadata")
+    density_protocol = binding.get("observed_density_protocol")
+    if not isinstance(density_protocol, dict) or not density_protocol:
+        raise ValueError("Combined validation selection needs its observed-density validation contract")
+    weight = settings.get("observed_nll_weight")
+    velocity = state.get("best_velocity_selection_score")
+    nll = state.get("best_observed_nll_per_dimension")
+    score = state.get("best_selection_score")
+    if (any(type(v) not in (int, float) or not math.isfinite(v)
+            for v in (weight, velocity, nll, score)) or weight <= 0 or velocity < 0
+            or state.get("observed_nll_weight") != weight
+            or not math.isclose(score, velocity + weight * nll, rel_tol=1e-7, abs_tol=1e-9)):
+        raise ValueError("Saved combined validation objective disagrees with its MSE/NLL components")
+    return {**validation_contract(binding), "observed_nll_weight": weight,
+            "density_validation": density_protocol,
+            "objective": "velocity_MSE + weight * observed_NLL_per_dimension"}
+
+
 def select_student(config):
     """Metadata only. Weight hashes/bindings are checked again in the worker."""
     source = config["teacher"]
@@ -114,16 +137,24 @@ def select_student(config):
             if metric == "auto":
                 metric = "student_ode_emd_heldout" if report.get("heldout_indices") else "student_ode_emd_mean"
             mse_selection = metric == "validation_selection_score"
-            score = state.get("best_selection_score") if mse_selection else report.get(metric)
-            if type(score) not in (int, float) or not math.isfinite(score) or score < 0:
+            combined_selection = metric == "validation_objective"
+            within_selector = binding.get("settings", {}).get("checkpoint_selection", "velocity_mse")
+            if mse_selection and (within_selector != "velocity_mse"
+                                  or state.get("checkpoint_selection", "velocity_mse") != "velocity_mse"):
+                raise ValueError("This checkpoint uses combined-loss selection; request validation_objective explicitly")
+            score = state.get("best_selection_score") if mse_selection or combined_selection else report.get(metric)
+            if (type(score) not in (int, float) or not math.isfinite(score)
+                    or (score < 0 and not combined_selection)):
                 raise ValueError(f"Missing finite saved {metric}")
-            protocol = ({"metric": metric, "validation": validation_contract(binding)} if mse_selection else
+            protocol = ({"metric": metric, "validation": objective_contract(binding, state)} if combined_selection else
+                        {"metric": metric, "validation": validation_contract(binding)} if mse_selection else
                         {"space": report.get("space"), "protocol": report.get("protocol"),
                          "heldout_indices": report.get("heldout_indices"), "metric": metric})
             reference_metric = "teacher_ode_emd_heldout" if report.get("heldout_indices") else "teacher_ode_emd_mean"
             candidates.append({"checkpoint": str(checkpoint), "run_dir": str(directory),
                                "score": score, "metric": metric, "checkpoint_step": state["best_step"],
-                               "teacher_emd": report.get(reference_metric if mse_selection else metric.replace("student_", "teacher_", 1)),
+                               "teacher_emd": report.get(reference_metric if mse_selection or combined_selection else metric.replace("student_", "teacher_", 1)),
+                               "checkpoint_selection": within_selector,
                                "protocol": protocol, "binding_sha256": binding.get("binding_sha256")})
         except (ValueError, KeyError, TypeError, OSError) as error:
             rejected.append({"run_dir": str(directory), "reason": str(error)})
@@ -151,7 +182,11 @@ def select_student(config):
     return {**chosen, "teacher_sha256": teacher["checkpoint_sha256"],
             "candidate_count": len(candidates), "candidates": candidates, "rejected": rejected,
             "selection_cohorts": progress, "selection_final": final,
-            "across_runs_selection": ("lowest saved validation velocity-MSE selection score, for this exact teacher"
-                                      if mse_selection else "lowest saved student ODE W1 EMD, for this exact teacher"),
-            "within_run_selection": "existing best.pt chosen by validation velocity MSE; no weights changed",
+            "across_runs_selection": ("explicit pinned checkpoint; no across-run ranking performed" if pinned else
+                                      "lowest saved validation objective at the same density weight" if chosen["metric"] == "validation_objective" else
+                                      "lowest saved validation velocity-MSE selection score, for this exact teacher" if mse_selection else
+                                      "lowest saved student ODE W1 EMD, for this exact teacher"),
+            "within_run_selection": ("existing best.pt chosen by combined validation MSE + weighted observed NLL; no weights changed"
+                                     if chosen["checkpoint_selection"] == "validation_objective" else
+                                     "existing best.pt chosen by validation velocity MSE; no weights changed"),
             "data_reuse": "retrospective evaluation; selection populations are not claimed to be untouched test data"}

@@ -31,6 +31,46 @@ external MFM checkout; those source YAMLs are not Flow2PC stage configurations.
 The organization is shared; method-specific YAML parameters, loss functions and
 training loops remain method-specific. Existing launchers resolve these paths.
 
+## Frozen observed-time NLL students for the next phase
+
+[selected_students.yaml](selected_students.yaml) is the checkpoint catalog for
+**14 selected students**: ALI-CFM and OTP-FM on ST, CITE-5D/50D/100D, knot, GOM
+and Beijing. It is metadata, **not** a `main.py --config` stage configuration.
+For the next phase, use each entry's existing `checkpoint`, `checkpoint_sha256`
+and `checkpoint_step`; no retraining is required. Check the hash when loading
+these externally stored weights so a later file replacement is detected.
+
+The exact historical training recipes are recorded separately at:
+
+```text
+distill/alicfm/observed_density/selected/alicfm_<dataset>_hclt.yaml
+distill/otpfm/observed_density/selected/otpfm_<dataset>_hclt.yaml
+```
+
+These match their completed source `resolved_config.yaml`, including the full
+training budget, teacher path, student parameters, objective, validation scope,
+native benchmark settings, logging and completed output directory. For example,
+an OTP knot recipe has 20,000 training steps, while its selected `best.pt` is
+step 12,000; the catalog records both instead of shortening the recipe to the
+selected step. These files identify historical runs. Use a fresh `output.dir`
+and the GPU-7 budgeted queue for any new training replication.
+
+The snapshot retains the two already approved ST pins. Other entries use the
+lowest completed **direct-PC** native dataset distance in the declared
+observed-time NLL sweeps: held-out W1 for ST/CITE, mean noninitial W1 for knot,
+and held-out raw-coordinate W2 for GOM/Beijing. This is retrospective benchmark
+selection; it is not an untouched-test claim or a comparison of weighted losses
+across lambda. The actual within-run checkpoint criterion is also preserved:
+ALI-CFM ST used velocity MSE, while the other selected checkpoints used combined
+validation MSE plus weighted NLL. GOM/Beijing additionally record their approved
+held-out-time density validation. Knot keeps 1,024 student-training points per
+time but its saved benchmark still uses the ten-point teacher-bound references.
+
+The catalog includes teacher/checkpoint hashes, data roots, source config and
+report paths, selection components and teacher/ODE/direct-PC scores. Checkpoints
+and datasets remain outside Git. The base sweep recipes and earlier experiment
+pins are unchanged; future phase configs can explicitly consume this snapshot.
+
 ## Selected sweep teachers
 
 The ALI-CFM GOM/Beijing presets, ten OTP-FM single-cell/knot/ST/tracking presets,
@@ -91,6 +131,18 @@ See [the recovered sampler and its supported protocols](../docs/OTPFM_DISTILLATI
 The optional ALI-CFM/OTP-FM initial-density pilot has separate ST configs under
 `distill/{alicfm,otpfm}/source_anchor/`; selected experiment recipes remain unchanged.
 See [the objective, validation and launch protocol](../docs/experiments/SOURCE_DENSITY_ANCHOR.md).
+The follow-up ST recipes in `distill/{alicfm,otpfm}/observed_density/` instead
+supervise NLL at all non-held-out observed training times, matching pdtung's
+protocol. Run `bash scripts/run_st_observed_nll_gpu7.sh`: 24 trials over 12 NLL
+weights (.003--10), with four concurrent students,
+physical GPU 7 only, combined 16 GB budget, W&B `flow2pc`, final comparison plots.
+These ST recipes select `best.pt` by combined validation MSE + lambda*NLL,
+with separately logged components and fresh `st-observed-nll-sweep-v2-combined`
+outputs. The completed v1 sweep used velocity-only checkpoint selection.
+The same launcher with `--otpfm-tune` runs the focused 24-trial OTP-FM ST grid:
+six NLL weights (.03--1.5) and four learning rates (.0002--.002), preserving the
+20,000-step budget and final ST W1/overlay evaluation. Its separate output root
+is `st-otpfm-observed-nll-lr-sweep-v1`.
 The 42-run ST refinement reuses these same configs and the existing pilot
 controller, varying only NLL weight and learning rate:
 `bash scripts/run_source_nll_refinement_8gpu.sh`. It does not replace selected
@@ -105,3 +157,18 @@ reuse them and train seeds 1/2; see
 The CITE-5D/50D/100D and knot source-NLL recipes share `source_anchor/` and
 preserve each selected recipe's final benchmark settings. See the
 [40-run pilot and separate query audits](../docs/experiments/SOURCE_NLL_MULTIDATA.md).
+
+GOM/Beijing source-NLL recipes also live in `source_anchor/`, preserving each
+ordinary preset's frozen teacher, student and final evaluation settings. Their
+explicit `source_nll_validation: false` retains the native no-row-validation
+split without inventing source validation cells. See the
+[40-run transport sweep](../docs/experiments/SOURCE_NLL_TRANSPORT.md).
+Its E3 follow-up presets live under
+`experiments/<experiment>/<teacher>/source_nll_transport/`: four E3.1 pairs
+for GOM/Beijing and two E3.2 GOM pairs. They pin completed sweep candidates;
+Beijing's 1D checkpoint has no same-time missing-coordinate task.
+
+The completed weight-.1 CITE students are pinned for E3.1/E3.2 under
+`experiments/<experiment>/<teacher>/source_nll_cite/`. They retain the full model
+dimension and use declared feature queries, without promoting new student
+hyperparameters. See [the CITE E3 protocol and launcher](../docs/experiments/E3_CITE_SOURCE_NLL.md).

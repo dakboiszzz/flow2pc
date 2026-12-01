@@ -216,13 +216,16 @@ def _numerical_failure(error):
 
 
 @torch.no_grad()
-def evaluate(student, teacher, data, settings, device, output_dir=None, *, teacher_cache=None):
+def evaluate(student, teacher, data, settings, device, output_dir=None, *, teacher_cache=None,
+             initial_population=None):
     """Both prediction modes are diagnostics; neither selects the checkpoint.
 
     Direct samples get separate RNG scopes so enabling them cannot change ODE
     particles, references, or subsequent training draws. Numerical failures are
     reported per prediction mode, while programming/contract errors propagate.
     An optional run-local cache reuses only deterministic frozen teacher work.
+    An explicit initial_population supplies evaluation-only earliest-time
+    states in saved model coordinates; default dataset sources are unchanged.
     """
     device = torch.device(device)
     samples, seed = int(settings.get("samples", 512)), int(settings.get("seed", 2026))
@@ -232,7 +235,22 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
         raise ValueError("Evaluation ode_substeps must be positive")
     protocol = benchmark(data)
     if "rollout_origin" in settings:
-        protocol["rollout_origin"] = settings["rollout_origin"]
+      protocol["rollout_origin"] = settings["rollout_origin"]
+
+    if initial_population is not None:
+        if (
+            protocol["rollout_origin"] != "earliest"
+            or not torch.is_tensor(initial_population)
+            or initial_population.ndim != 2
+            or initial_population.shape[1] != data.dim
+            or not len(initial_population)
+            or not torch.isfinite(initial_population).all()
+        ):
+            raise ValueError(
+                "An evaluation initial-population override needs finite "
+                "[N,D] states and earliest-time rollout"
+            )
+
     transport = protocol["dataset"] in ("gom", "beijing")
     w2_policy = settings.get("transport_w2_population_policy", "truncate")
     if w2_policy not in ("truncate", "full"):
@@ -265,7 +283,13 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
         report["time_transform"] = info["time_transform"]
     try:
         with evaluation_seed(seed, device):
-            source = _population(data, 0, settings.get("source_split", "all"))
+            source = (initial_population if initial_population is not None else
+                      _population(data, 0, settings.get("source_split", "all")))
+            if initial_population is not None:
+                report["protocol"]["initial_population_override"] = {
+                    "role": "explicit evaluation-only initial population in saved model coordinates",
+                    "available_count": len(source), "saved_training_data_unchanged": True,
+                }
             initial = fixed_subset(source, samples, seed).flatten(1).to(device)
             if not len(initial):
                 raise ValueError("Evaluation source is empty")

@@ -109,7 +109,9 @@ def result_row(run):
         "lr": settings["lr"], "steps": settings["steps"],
         "batch_size": settings["batch_size"], "seed": run.config["seed"],
         "best_step": run.state.get("best_step"),
-        "validation_velocity_mse": run.state.get("best_selection_score"),
+        "validation_velocity_mse": run.state.get("best_velocity_selection_score", run.state.get("best_selection_score")),
+        "validation_selection_score": run.state.get("best_selection_score"),
+        "checkpoint_selection": settings.get("checkpoint_selection", "velocity_mse"),
         "teacher_ode_emd_mean": run.metrics.get("teacher_ode_emd_mean"),
         "student_ode_emd_mean": run.metrics.get("student_ode_emd_mean"),
         "teacher_ode_emd_heldout": run.metrics.get("teacher_ode_emd_heldout"),
@@ -163,12 +165,23 @@ def summary(args, runs, active, state):
 
 def execute(args, runs, *, report=summary, details=None):
     """Shared metadata preview and worker queue for student sweep controllers."""
-    if (min(args.workers_per_gpu, args.threads) < 1 or args.max_parallel < 2
+    budget = getattr(args, "gpu_memory_budget_gb", None)
+    if budget is not None:
+        from flow2pc.utils.gpu_budget import worker_allocation_bytes
+
+        if args.gpus != "7" or args.max_parallel > args.workers_per_gpu:
+            raise ValueError("Budgeted launch requires physical GPU 7 only and max_parallel <= workers_per_gpu")
+        worker_allocation_bytes(budget, args.workers_per_gpu)
+    if (min(args.workers_per_gpu, args.threads) < 1 or args.max_parallel < (1 if budget else 2)
             or args.worker_retries < 0
             or any(not math.isfinite(v) or v <= 0
                    for v in (args.min_free_gb, args.min_disk_free_gb))):
         raise ValueError("Invalid parallel resource settings")
     args.output_root = args.output_root.expanduser().resolve()
+    selection_modes = {r.config["distillation"].get("checkpoint_selection", "velocity_mse") for r in runs}
+    selection_label = ("validation_velocity_MSE_plus_weighted_observed_NLL"
+                       if selection_modes == {"validation_objective"} else
+                       "validation_velocity_MSE_only" if selection_modes == {"velocity_mse"} else "per_recipe")
     for run in runs:
         batch.inspect_run(run, args.retry_incomplete)
     blocked = Counter((run.dataset, run.error) for run in runs if run.status == "blocked")
@@ -178,9 +191,12 @@ def execute(args, runs, *, report=summary, details=None):
         "grid": {"num_latents": args.latents, "time_features": args.time_features,
                  "learning_rates": args.learning_rates},
         "teachers": {run.dataset: run.config["teacher"]["checkpoint"] for run in runs},
-        "selection": "validation_velocity_MSE_only",
+        "selection": selection_label,
         "gpus": args.gpus, "max_parallel": args.max_parallel,
         "workers_per_gpu": args.workers_per_gpu, "min_free_gb": args.min_free_gb,
+        **({"gpu_memory_budget_gb": budget,
+            "worker_allocator_limit_bytes": worker_allocation_bytes(budget, args.workers_per_gpu)}
+           if budget is not None else {}),
         "output_root": str(args.output_root), "wandb_project": "flow2pc",
         "controller_loaded_torch": "torch" in sys.modules,
         "counts": {name: sum(run.status == name for run in runs)
@@ -204,10 +220,10 @@ def execute(args, runs, *, report=summary, details=None):
             failed = any(run.status == "blocked" for run in runs)
             report(args, runs, [], "summary_only" if args.summarize_only else "failed" if failed else "complete")
             return int(failed)
-        devices = batch.selected_devices(args.gpus, batch.gpu_inventory())
+        devices = batch.selected_devices(args.gpus, batch.gpu_inventory(), minimum=1 if budget else 2)
         args.max_parallel = min(args.max_parallel, len(devices) * args.workers_per_gpu)
         batch.atomic_json(args.output_root / "distillation_plan.json", {
-            "teacher_training": False, "selection": "validation_velocity_MSE_only",
+            "teacher_training": False, "selection": selection_label,
             "runs": [{"dataset": run.dataset, "name": run.name, "config": run.config}
                      for run in runs],
             **(details or {}),

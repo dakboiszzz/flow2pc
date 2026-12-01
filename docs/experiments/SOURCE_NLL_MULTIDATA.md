@@ -1,5 +1,62 @@
 # Full-dimensional CITE and knot distillation pilot
 
+## Observed-time NLL overnight sweep (2026-11-30)
+
+Run `bash scripts/run_observed_nll_multidata_gpu7.sh`; add `--dry-run` to inspect
+metadata without starting model work. This new batch uses the same observed-time
+objective as the recent ST runs, rather than the historical initial-only pilot
+described below. Its eight YAMLs are in `configs/distill/<method>/observed_density/`.
+
+The first pass has **32 runs**: ALI-CFM and OTP-FM on knot and CITE-5D/50D/100D,
+at NLL weights `1.5, .1, .5, 5`. Weight 1.5 covers all eight teacher/dataset
+pairs first. Each run starts fresh for **10,000 steps** with seed 0 and the
+existing recipe's learning rate, architecture and sampler. This shorter budget
+is an overnight search, not a claim of full convergence. The YAMLs retain their
+full recipe step counts; only this launcher's explicit `--steps 10000` overrides
+them. Old CITE run durations vary substantially, so completion within six hours
+is not guaranteed. The queue continues until all runs finish and resumes saved
+updates when the same command is rerun; there is no six-hour forced cutoff.
+
+NLL uses real training rows at a uniformly sampled non-held-out observation
+time, divided by state dimension. `best.pt` minimizes validation velocity MSE
+plus that run's weighted observed-time validation NLL. Reserved validation rows
+are never replaced with train/test rows. Differently weighted objectives are
+not ranked against one another, and no winner is chosen using test calibration.
+The summary records velocity MSE, density NLL, combined loss and final benchmark
+diagnostics so the trade-off can be reviewed after the sweep.
+
+All 5/50/100 CITE coordinates are retained. Knot retains 1,024 independent points
+per time, its original time grid and `+1` lift, and saved teacher preprocessing.
+Teachers, PC model code, initialization and velocity sampling are unchanged.
+Final evaluation settings and comparison images remain those of each dataset
+recipe. In particular, knot's final historical benchmark still references the
+teacher's small original populations; it must not be reported as the separate
+1,024-point analytic evaluation or as reliable density calibration.
+
+One queue shares physical **GPU 7**, with four workers, a combined **16 decimal
+GB** budget guard and a 2.5 GB Torch allocator ceiling per worker plus reserved
+context headroom. This is software enforcement, not hardware isolation. Use
+`--workers-per-gpu 2 --max-parallel 2` for 6 GB allocator ceilings if a larger
+CITE run exceeds the four-worker limit. Resuming does not change its science.
+No automatic lower-memory model or sampler is substituted on failure.
+
+W&B project remains `flow2pc`. This overnight wrapper defaults to **offline**
+because the preceding ST runs received authentication errors; SDK logs and
+images are retained locally for later sync. Set `WANDB_MODE=online` once access
+is restored. No login or remote service is required to finish training.
+Outputs, checkpoints, per-run images and aggregate `summary.csv` stay under
+`/data/lthung/flow2pc/distill/observed-nll-multidata-overnight-v1/`.
+Override `OBSERVED_NLL_MULTIDATA_OUTPUT_ROOT` to create a distinct batch.
+
+Live progress, after launching in a persistent terminal:
+
+```bash
+watch -n 30 'cat /data/lthung/flow2pc/distill/observed-nll-multidata-overnight-v1/_launcher/status.json'
+tail -F /data/lthung/flow2pc/distill/observed-nll-multidata-overnight-v1/_launcher/logs/*.log
+```
+
+## Historical initial-time-only pilot
+
 This phase prepares new students for later E3 probability/conditional queries.
 It uses frozen ALI-CFM and OTP-FM teachers, existing selected student recipes,
 and the already implemented objective
@@ -97,6 +154,42 @@ it is not a large-sample density check. The explicit diagnostics below use
 2,048 PC draws. Later knot E3 coverage should use the already-supported fresh
 analytic reference, rather than treating ten saved points as adequate ground
 truth. Newly generated student test rows are not used to choose a checkpoint.
+
+### Reevaluate completed knot checkpoints with larger independent populations
+
+The dedicated reevaluation path replaces only the finite evaluation banks.
+It evaluates all ten existing knot `best.pt` checkpoints with **1,024 independent
+reference observations at every saved time, 1,024 direct PC draws per time, and
+1,024 fresh analytic initial states shared by the teacher/student ODEs**. The
+initial bank is independent of the initial reference bank. It does not reuse
+the expanded student training/validation/test rows. This is explicitly a fresh
+analytic initial-law evaluation, separately labeled from the original finite
+empirical-source benchmark. Frozen checkpoint bindings are checked against the
+original teacher data before constructing the evaluation view.
+
+The lifted curve, sigma, full time grid, raw-coordinate W1, noninitial-time
+macro average, and each recipe's solver settings are preserved. Three sampling
+seeds (20261127/28/29) give 30 evaluation jobs, with one worker per selected GPU
+and GPU 3 rejected. These seeds quantify MC variability for frozen models;
+they are not additional training replicates or a hyperparameter selection rule.
+
+```bash
+# Metadata-only preview; no models, GPU queries or output writes.
+bash scripts/reevaluate_knot_students_7gpu.sh --dry-run
+
+# Reevaluate; no training or checkpoint updates.
+bash scripts/reevaluate_knot_students_7gpu.sh
+```
+
+Results go to `/data/lthung/flow2pc/evaluation/knot-resampled-v1/`:
+`summary.csv` contains per-seed scores, `aggregate.csv` contains mean/std across
+all three requested MC seeds, and per-run `eval/` contains comparison images,
+full sample banks, per-time W1 and sampling provenance. Aggregates remain blank
+until every requested seed completes. W&B project is `flow2pc`, with the existing
+offline/local fallback. Existing training outputs and ten-point evaluations
+are preserved. Reruns skip compatible completed outputs; partial/failed outputs
+remain visible. Use `--output-root` to preserve an incomplete attempt and retry
+in a fresh directory. No reevaluation or tests were run while preparing this code.
 
 ## Commands
 

@@ -10,5 +10,9 @@ EXPERIMENTS = {
 
 
 def run(config):
+    from flow2pc.utils.gpu_budget import apply_worker_memory_limit
+
+    # Set the allocator ceiling before importing runners or loading models.
+    apply_worker_memory_limit(config["device"])
     module = import_module(EXPERIMENTS[config["experiment"]] + ".runner")
     return module.run(config)

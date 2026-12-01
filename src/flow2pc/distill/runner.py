@@ -18,7 +18,10 @@ from flow2pc.data.metric_registry import load_dataset
 from flow2pc.data.restore import restore_dataset
 from flow2pc.pretrain.models.alicfm.query_policy import resolve_sampler
 from flow2pc.distill.sampling import sample_batch, sample_mfm_batch, sample_mmfm_batch, velocity_mse
-from flow2pc.distill.objectives import anchored_velocity_loss, validate_source_density
+from flow2pc.distill.objectives import (
+    anchored_velocity_loss, combined_validation_loss, density_validation_cells, observed_density_batch, source_validation_cells,
+    validate_observed_density, validate_source_density,
+)
 from flow2pc.distill.performance import StepTimer, population_diagnostic_indices
 from flow2pc.distill.student import (
     build_optimizer,
@@ -223,6 +226,9 @@ def save(path, payload):
 
 
 def _run_ali(config):
+    from flow2pc.utils.gpu_budget import apply_worker_memory_limit
+
+    memory_budget = apply_worker_memory_limit(config["distillation"].get("device", "cpu"))
     teacher, dataset, sampler = prepare(config)
     from flow2pc.evaluation.figures import validate_resources
 
@@ -231,6 +237,9 @@ def _run_ali(config):
     device = next(teacher.parameters()).device
     source_weight = cfg.get("source_nll_weight", 0.0)
     monitor_source = "source_nll_weight" in cfg
+    observed_weight = cfg.get("observed_nll_weight", 0.0)
+    monitor_observed = "observed_nll_weight" in cfg
+    select_combined = cfg.get("checkpoint_selection", "velocity_mse") == "validation_objective"
     output = Path(config["output"]["dir"])
     if output.exists() and not cfg.get("resume", False):
         raise FileExistsError(
@@ -267,7 +276,8 @@ def _run_ali(config):
         "seed": config["seed"],
         "settings": {k: v for k, v in cfg.items() if k not in ("resume", "device")},
         "sampler": sampler if isinstance(sampler, str) else sampler.contract,
-        "objective": ("teacher_velocity_MSE_plus_initial_NLL" if source_weight > 0
+        "objective": ("teacher_velocity_MSE_plus_observed_NLL" if observed_weight > 0 else
+                      "teacher_velocity_MSE_plus_initial_NLL" if source_weight > 0
                       else "teacher_velocity_MSE_only"),
         "clamp_scale_derivative": clamp_derivative,
     }
@@ -278,14 +288,53 @@ def _run_ali(config):
             "weight": source_weight, "normalization": "mean negative log probability per state coordinate",
             "coordinate_space": "saved teacher-input coordinates",
             "model_time": dataset.metadata.model_times[0], "training_split": "train",
-            "validation_split": "val", "time_index": 0,
+            "validation_split": "val" if cfg.get("source_nll_validation", True) else None, "time_index": 0,
             "checkpoint_selection": "unchanged dataset-specific validation velocity MSE",
             "teacher_velocity_queries": "unchanged; independent source RNG stream",
         }
+        if not cfg.get("source_nll_validation", True):
+            binding["source_density_protocol"]["validation_note"] = (
+                "Source-NLL validation explicitly disabled; no train/test fallback or new row split")
         if student_data_contract is not None:
             binding["source_density_protocol"]["population_contract"] = "student_training_data"
             binding["source_density_protocol"]["teacher_velocity_queries"] = (
                 "unchanged sampler algorithm; explicit student_training_data marginal populations")
+    if monitor_observed:
+        from flow2pc.data.base import heldout_indices
+
+        observed_indices = list(dataset.observed)
+        heldout = heldout_indices(dataset)
+        if (not observed_indices or set(observed_indices) & set(heldout)
+                or len(set(observed_indices)) != len(observed_indices)):
+            raise ValueError("Observed NLL cannot include held-out or duplicate time indices")
+        density_validation_scope = cfg.get("observed_nll_validation_scope", "observed_rows")
+        density_validation_indices = heldout if density_validation_scope == "heldout_times" else observed_indices
+        if density_validation_scope == "heldout_times" and (
+                not heldout or cfg.get("validation_scope") != "heldout_times"):
+            raise ValueError("Held-out density validation needs existing held-out times and velocity validation there")
+        binding["observed_density_protocol"] = {
+            "weight": observed_weight, "normalization": "mean negative log probability per state coordinate",
+            "coordinate_space": "saved teacher-input coordinates",
+            "time_indices": observed_indices, "heldout_indices_excluded": heldout,
+            "model_times": [dataset.metadata.model_times[i] for i in observed_indices],
+            "physical_times": [dataset.metadata.physical_times[i] for i in observed_indices],
+            "time_sampling": "uniform observed index per update, then uniform real training rows",
+            "training_split": "train", "validation_split": "val",
+            "checkpoint_selection": ("validation velocity MSE + training weight * observed validation NLL"
+                                     if select_combined else "unchanged dataset-specific validation velocity MSE"),
+            "teacher_velocity_queries": "unchanged; independent density RNG stream",
+            "teacher_generated_density_samples": False,
+        }
+        if density_validation_scope == "heldout_times":
+            # Explicitly approved transport protocol: preserve all original rows
+            # and time splits. No held-out rows enter the training NLL term.
+            binding["observed_density_protocol"].update(
+                validation_scope="heldout_times", validation_split="test",
+                validation_time_indices=density_validation_indices,
+                validation_model_times=[dataset.metadata.model_times[i] for i in density_validation_indices],
+                validation_physical_times=[dataset.metadata.physical_times[i] for i in density_validation_indices],
+                validation_reuse="retrospective checkpoint selection on held-out-time test populations; not untouched test",
+            )
     temporal_validation = temporal_validation_contract(dataset, cfg)
     if temporal_validation is not None:
         # Do not compare a resumed row-validation best score with the new
@@ -345,12 +394,17 @@ def _run_ali(config):
     source_rng = torch.Generator().manual_seed(config["seed"] + 30000)
     source_validation = None
     best_source_nll = None
+    observed_validation, best_observed_nll = {}, None
+    best_velocity_selection = None
     if monitor_source:
-        if not len(pools[0]) or not len(validation_pools[0]):
-            raise ValueError("Source-NLL pilot requires nonempty initial train and val cells; no test fallback")
-        limit = cfg.get("validation_batches", 4) * cfg.get("validation_batch_size", 128)
-        source_order = torch.randperm(len(validation_pools[0]), generator=torch.Generator().manual_seed(config["seed"] + 40000))
-        source_validation = validation_pools[0][source_order[:limit]]
+        source_validation = source_validation_cells(pools[0], validation_pools[0], cfg, config["seed"])
+    if monitor_observed:
+        observed_validation = {
+            i: (density_validation_cells(dataset.get_marginal(i, "test").materialize(), cfg, config["seed"] + i)
+                if density_validation_scope == "heldout_times" else
+                source_validation_cells(pools[i], validation_pools[i], cfg, config["seed"] + i))
+            for i in density_validation_indices
+        }
     best, best_step, start = float("inf"), None, 1
     if previous:
         student.load_state_dict(previous["state_dict"], strict=True)
@@ -362,6 +416,14 @@ def _run_ali(config):
                 raise ValueError("Anchored resume checkpoint is missing its source RNG state")
             source_rng.set_state(previous["source_rng"])
             best_source_nll = previous.get("best_source_nll_per_dimension")
+        if monitor_observed:
+            if "observed_nll_rng" not in previous:
+                raise ValueError("Observed-NLL resume checkpoint is missing its density RNG state")
+            source_rng.set_state(previous["observed_nll_rng"])
+            best_observed_nll = previous.get("best_observed_nll_per_dimension")
+            best_velocity_selection = previous.get("best_velocity_selection_score")
+            if select_combined and previous.get("best_step") is not None and best_velocity_selection is None:
+                raise ValueError("Combined-selection checkpoint lacks its selected velocity component")
         torch.set_rng_state(previous["torch_rng"])
         if device.type == "cuda" and previous.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(previous["cuda_rng"], device)
@@ -378,6 +440,8 @@ def _run_ali(config):
         teacher, dataset, validation_pools, cfg, config["seed"] + 100000, sampler
     )
     output.mkdir(parents=True, exist_ok=True)
+    if memory_budget is not None:
+        atomic_json(output / "worker_memory_budget.json", memory_budget)
     if student_data_contract is not None:
         atomic_json(output / "student_training_data.json", student_data_contract)
     with atomic_path(output / "resolved_config.yaml") as temporary:
@@ -411,7 +475,7 @@ def _run_ali(config):
     logger = None
     try:
         logger = LocalLogger(output, config, append=previous is not None)
-        if monitor_source and previous is None:
+        if source_validation is not None and previous is None:
             initial_nll = validate_source_density(
                 student, source_validation, dataset.metadata.model_times[0],
                 cfg.get("validation_batch_size", 128))
@@ -423,6 +487,23 @@ def _run_ali(config):
             })
             logger.log({"train/step": 0, "validation/source_nll_per_dimension": initial_nll,
                         "validation/source_cell_count": len(source_validation)})
+        elif monitor_source and previous is None:
+            atomic_json(output / "source_density_initial.json", {
+                "source_nll_per_dimension": None, "source_split": None,
+                "time_index": 0, "model_time": dataset.metadata.model_times[0],
+                "cell_count": 0, "step": 0,
+                "reason": "Source-NLL validation explicitly disabled; no reserved source rows used",
+            })
+        if monitor_observed and previous is None:
+            initial_score, time_scores = validate_observed_density(
+                student, observed_validation, dataset.metadata.model_times,
+                cfg.get("validation_batch_size", 128))
+            atomic_json(output / "observed_density_initial.json", {
+                "observed_nll_per_dimension": initial_score, "by_time": time_scores,
+                "time_indices": density_validation_indices,
+                "source_split": "test" if density_validation_scope == "heldout_times" else "val", "step": 0,
+            })
+            logger.log({"train/step": 0, "validation/observed_nll_per_dimension": initial_score})
 
         def checkpoint(step):
             payload = {
@@ -446,6 +527,12 @@ def _run_ali(config):
             if monitor_source:
                 payload.update(source_rng=source_rng.get_state(),
                                best_source_nll_per_dimension=best_source_nll)
+            if monitor_observed:
+                payload.update(observed_nll_rng=source_rng.get_state(),
+                               best_observed_nll_per_dimension=best_observed_nll)
+            if select_combined:
+                payload.update(checkpoint_selection="validation_objective",
+                               best_velocity_selection_score=best_velocity_selection)
             return payload
 
         # Allow an OOM on the first update to resume without abandoning this run.
@@ -466,9 +553,14 @@ def _run_ali(config):
                 optimizer.zero_grad(set_to_none=True)
                 source = (pools[0][torch.randint(len(pools[0]), (cfg["batch_size"],), generator=source_rng)]
                           if source_weight > 0 else None)
+                density_time, density_index = dataset.metadata.model_times[0], None
+                if observed_weight > 0:
+                    source, density_time, density_index = observed_density_batch(
+                        pools, dataset.metadata.model_times, observed_indices, heldout,
+                        cfg["batch_size"], source_rng)
                 loss, velocity_loss, source_nll = anchored_velocity_loss(
-                    student, teacher, batch, weight=source_weight, source=source,
-                    model_time=dataset.metadata.model_times[0])
+                    student, teacher, batch, weight=observed_weight if monitor_observed else source_weight,
+                    source=source, model_time=density_time)
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Non-finite student distillation objective")
                 loss.backward()
@@ -489,6 +581,14 @@ def _run_ali(config):
                 if source_nll is not None:
                     row["train/source_nll_per_dimension"] = float(source_nll.detach())
                     row["train/weighted_source_nll"] = source_weight * float(source_nll.detach())
+            if monitor_observed:
+                row.update({"train/loss": float(loss.detach()),
+                            "train/observed_nll_weight": observed_weight})
+                if source_nll is not None:
+                    row.update({"train/observed_nll_per_dimension": float(source_nll.detach()),
+                                "train/weighted_observed_nll": observed_weight * float(source_nll.detach()),
+                                "train/observed_nll_time_index": density_index,
+                                "train/observed_nll_model_time": float(density_time)})
             if validating:
                 with timer.measure("velocity_validation"):
                     scores = validate(
@@ -498,15 +598,31 @@ def _run_ali(config):
                     raise FloatingPointError("Non-finite validation velocity error")
                 row.update({"validation/" + k: v for k, v in scores.items()})
                 source_score = None
-                if monitor_source:
+                if source_validation is not None:
                     source_score = validate_source_density(
                         student, source_validation, dataset.metadata.model_times[0],
                         cfg.get("validation_batch_size", 128))
                     row["validation/source_nll_per_dimension"] = source_score
                     row["validation/source_cell_count"] = len(source_validation)
-                if scores["selection_score"] < best:
-                    best, best_step = scores["selection_score"], step
+                observed_score = None
+                if monitor_observed:
+                    observed_score, time_scores = validate_observed_density(
+                        student, observed_validation, dataset.metadata.model_times,
+                        cfg.get("validation_batch_size", 128))
+                    row["validation/observed_nll_per_dimension"] = observed_score
+                    row.update({f"validation/observed_nll_time_{i}": score
+                                for i, score in time_scores.items()})
+                selection_score = scores["selection_score"]
+                if select_combined:
+                    selection_score = combined_validation_loss(selection_score, observed_score, observed_weight)
+                    row["validation/velocity_selection_score"] = scores["selection_score"]
+                    row["validation/combined_loss"] = selection_score
+                    row["validation/selection_score"] = selection_score
+                if selection_score < best:
+                    best, best_step = selection_score, step
                     best_source_nll = source_score
+                    best_observed_nll = observed_score
+                    best_velocity_selection = scores["selection_score"]
                     with timer.measure("checkpoint_io"):
                         save(output / "checkpoints/best.pt", checkpoint(step))
                 if cfg.get("validation_population_metrics", True):
@@ -535,7 +651,7 @@ def _run_ali(config):
                     diagnostics["checkpoint_step"] = step
                     log_population_metrics(logger, diagnostics, namespace="validation")
                 print(
-                    f"step={step} velocity_mse={float(velocity_loss.detach()):.6g} validation_score={scores['selection_score']:.6g}"
+                    f"step={step} velocity_mse={float(velocity_loss.detach()):.6g} validation_score={selection_score:.6g}"
                     + (f" source_val_nll_per_dim={source_score:.6g}" if source_score is not None else ""),
                     flush=True,
                 )
@@ -641,6 +757,10 @@ def _run_ali(config):
                 "best_step": best_step,
                 **({"best_source_nll_per_dimension": best_source_nll,
                     "source_nll_weight": source_weight} if monitor_source else {}),
+                **({"best_observed_nll_per_dimension": best_observed_nll,
+                    "observed_nll_weight": observed_weight} if monitor_observed else {}),
+                **({"checkpoint_selection": "validation_objective",
+                    "best_velocity_selection_score": best_velocity_selection} if select_combined else {}),
             },
         )
     except BaseException as error:

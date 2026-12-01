@@ -10,8 +10,12 @@ from flow2pc.utils.checkpoint import atomic_json
 from flow2pc.utils.tracking import LocalLogger
 
 
-def _load_student(path, teacher, dataset, device):
-    """Restore the shared HCLT checkpoint; never initialize or train its source."""
+def _load_student(path, teacher, dataset, device, *, expected_step=None):
+    """Restore frozen HCLT weights with teacher/data checks.
+
+    Default callers still require the saved best checkpoint. Recovery evaluation
+    may explicitly pin another retained step, without rewriting its best history.
+    """
     import torch
 
     from flow2pc.distill.student import build_student
@@ -22,7 +26,10 @@ def _load_student(path, teacher, dataset, device):
         raise ValueError("Student checkpoint belongs to another teacher")
     if binding["dataset"] != dataset.contract():
         raise ValueError("Student checkpoint data/preprocessing differs from this teacher")
-    if saved.get("best_step") != saved["step"]:
+    if expected_step is not None:
+        if type(expected_step) is not int or expected_step < 1 or saved["step"] != expected_step:
+            raise ValueError("Explicit evaluation checkpoint does not match its pinned step")
+    elif saved.get("best_step") != saved["step"]:
         raise ValueError("Student evaluation requires the selected best checkpoint")
     if model["name"] != "hclt" or model.get("fourier_zero_center", False):
         raise ValueError("Expected the shared free-source HCLT checkpoint format")
