@@ -2,6 +2,8 @@
 
 import os
 import copy
+import importlib.util
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
@@ -64,13 +66,18 @@ def prepare(config):
 
         config = copy.deepcopy(config)
         config["model"]["params"].setdefault("source_root", str(MFM_LOCAL_ROOT))
-        return prepare_snapshots(config)
+        resolved = prepare_snapshots(config)
+        prepared = resolved["config"]
+        prepared["wandb"]["group"] = f"{prepared['data']['params']['profile']}-mfm"
+        return resolved
     _mapping(config, "MFM config", {"stage", "model", "data", "training", "seed", "output"},
              {"stage", "model", "data", "training", "output"})
     model = _mapping(config["model"], "model", {"name", "params"}, {"name"})
     if model["name"] != "mfm":
         raise ValueError("Native MFM pretraining requires model.name: mfm")
-    params = _mapping(model.get("params", {}), "model.params", {"source_root", "config_path"}, {"config_path"})
+    params = _mapping(model.get("params", {}), "model.params", {"source_root", "config_path", "native"})
+    if ("native" in params) == ("config_path" in params):
+        raise ValueError("Specify exactly one of model.params.native or model.params.config_path")
     data = _mapping(config["data"], "data", {"name", "root", "params"}, {"name", "root"})
     _mapping(data.get("params", {}), "data.params", set())
     _mapping(config["training"], "training", set())
@@ -83,13 +90,18 @@ def prepare(config):
     source = _path(params.get("source_root", str(MFM_LOCAL_ROOT)), "model.params.source_root")
     if not (source / "mfm/train/main.py").is_file():
         raise FileNotFoundError(f"MFM trainer is missing under {source}")
-    config_name = params["config_path"]
-    native_config = _path(config_name, "model.params.config_path", source)
-    if not native_config.is_file() and not Path(config_name).is_absolute():
-        native_config = _path(config_name, "model.params.config_path")
-    if not native_config.is_file():
-        raise FileNotFoundError(f"MFM native config is missing: {native_config}")
-    native = yaml.safe_load(native_config.read_text())
+    native_inline = "native" in params
+    if native_inline:
+        native = copy.deepcopy(params["native"])
+        native_config = None
+    else:
+        config_name = params["config_path"]
+        native_config = _path(config_name, "model.params.config_path", source)
+        if not native_config.is_file() and not Path(config_name).is_absolute():
+            native_config = _path(config_name, "model.params.config_path")
+        if not native_config.is_file():
+            raise FileNotFoundError(f"MFM native config is missing: {native_config}")
+        native = yaml.safe_load(native_config.read_text())
     if not isinstance(native, dict):
         raise ValueError("MFM native config must be a mapping")
     data_type, filename = DATA_TYPES[data["name"]]
@@ -107,25 +119,27 @@ def prepare(config):
     if filename and not (data_root / filename).exists():
         raise FileNotFoundError(f"MFM input is missing: {data_root / filename}")
     output_dir = _path(output["dir"], "output.dir")
+    if native_inline:
+        native_config = output_dir / "native_config.yaml"
     module = (
         "flow2pc.pretrain.models.mfm._source.mfm.train.main"
         if source == MFM_LOCAL_ROOT.resolve() else "mfm.train.main"
     )
-    source_groups = {
-        "arch": "arch_ot-mfm",
-        "sphere": "sphere_mfm",
-        "lidar": "lidar_mfm",
-    }
+    group = (f"{data['name']}{native['dim']}-mfm"
+             if data["name"] in ("cite", "multi") and native.get("dim") in (5, 50, 100)
+             else f"{data['name']}-mfm")
     command = [sys.executable, "-m", module, "--config_path", str(native_config)]
-    if data["name"] in source_groups:
-        command.extend(("--wandb_group", source_groups[data["name"]]))
+    command.extend(("--wandb_group", group))
     command.extend(("--working_dir", str(output_dir)))
-    return {
+    resolved = {
         "method": "mfm", "source_root": str(source), "data_root": str(data_root),
         "native_config": str(native_config), "output_dir": str(output_dir),
         "input_name": filename,
         "command": command,
     }
+    if native_inline:
+        resolved["native_parameters"] = native
+    return resolved
 
 
 def _prepare_output_data(resolved):
@@ -168,7 +182,32 @@ def run(resolved):
         from flow2pc.utils.checkpoint import atomic_json
 
         resolved = reserve_snapshot_output(resolved)
-        output = run_snapshots(resolved)
+        # Reuse the provenance-bound replacement sampler for the recorded ALI10
+        # snapshot without modifying the source-hashed MFM adapter files.
+        manifest_path = Path(resolved["config"]["data"]["root"]) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        if manifest.get("split_protocol") == "cell_tracking_ali_subset_v1":
+            from flow2pc.pretrain.models.mfm import snapshot_native
+
+            launcher_path = REPO_ROOT / "scripts/mfm/train_cell_tracking.py"
+            spec = importlib.util.spec_from_file_location("mfm_cell_tracking_launcher", launcher_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load ALI10 launcher: {launcher_path}")
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            original = snapshot_native.data_module
+            try:
+                snapshot_native.data_module = launcher.data_module
+                output = run_snapshots(resolved)
+            finally:
+                snapshot_native.data_module = original
+        else:
+            output = run_snapshots(resolved)
+        shared_st = "evaluation" in resolved["config"]
+        if shared_st and not resolved["config"]["evaluation"]["enabled"]:
+            return output
+        if shared_st:
+            from flow2pc.pretrain.models.mfm.st_ali_evaluation import evaluate_run, publish as publish_wandb
         try:
             report = evaluate_run(output, device=resolved["config"]["training"]["device"])
         except Exception as error:
@@ -185,8 +224,14 @@ def run(resolved):
         output = Path(resolved["output_dir"]).with_name(new_run_name())
         command = list(resolved["command"])
         command[-1] = str(output)
+        if "native_parameters" in resolved:
+            command[command.index("--config_path") + 1] = str(output / "native_config.yaml")
         resolved = {**resolved, "output_dir": str(output), "command": command}
     output = _prepare_output_data(resolved)
+    if "native_parameters" in resolved:
+        native_path = Path(resolved["command"][resolved["command"].index("--config_path") + 1])
+        with native_path.open("x") as handle:
+            yaml.safe_dump(resolved["native_parameters"], handle, sort_keys=False)
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (
         str(REPO_ROOT / "src"), resolved["source_root"], env.get("PYTHONPATH"))))

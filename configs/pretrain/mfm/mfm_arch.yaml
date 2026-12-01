@@ -3,7 +3,22 @@ seed: 42
 model:
   name: mfm
   params:
-    config_path: configs/pretrain/mfm/native/mfm_arch_source.yaml
+    native:
+      accelerator: gpu
+      devices:
+      - 4
+      data_type: arch
+      mfm: true
+      dim: 2
+      seeds:
+      - 42
+      whiten: false
+      t_exclude:
+      - 1
+      velocity_metric: land
+      gammas:
+      - 0.05
+      rho: 0.001
 data:
   name: arch
   root: data/arch/seed42

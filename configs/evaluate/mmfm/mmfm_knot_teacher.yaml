@@ -4,5 +4,8 @@ evaluation:
   role: teacher
   checkpoint: outputs/mmfm/knot/pretrain/checkpoints/best.pt
   device: cpu
+  params:
+    solver: euler_fixed
+    ode_substeps: 100
 output:
   dir: outputs/mmfm/knot/pretrain/reevaluation

@@ -9,7 +9,7 @@ model:
     flow_variance: adaptive2-4-0.01
 data:
   name: mfm_snapshots
-  root: data/mfm/prepared/sphere/seed42
+  root: data/sphere/seed42
   params:
     profile: sphere
 training:
@@ -21,6 +21,11 @@ output:
   dir: outputs/mmfm/sphere/pretrain
 evaluation:
   enabled: true
+  # Sphere teacher evaluation follows the native MFM full-population protocol.
+  samples: 0
+  solver: euler_fixed
+  ode_substeps: 100
+  time_indices: [1]
 wandb:
   project: flow2pc
   mode: online

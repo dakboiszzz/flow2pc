@@ -107,7 +107,7 @@ def prepare(raw):
     exp = ExperimentConfig(teacher=t, dataset=d, student=st, training=settings,
                            evaluation=c.get('evaluation', {}), wandb=c.get('wandb', {}))
     if name in ('mfm', 'mmfm'):
-        from flow2pc.utils.mfm_config import validate_config
+        from flow2pc.utils.mfm_mmfm_config import validate_config
         validate_config(exp)
     return stage, exp
 
@@ -215,15 +215,18 @@ def prepare_mmfm(raw):
     if not output.get("dir"):
         raise ValueError("output.dir is required")
     evaluation = {"enabled": True, "samples": 128, "projections": 32, "ode_substeps": 16, "seed": 1234,
-                  **mapping(c.get("evaluation", {}), "evaluation", {"enabled", "samples", "batch_size", "projections", "ode_substeps", "seed", "metric_space", "source_split", "reference_split", "time_indices", "solver", "tolerance", "max_nfe"})}
+                  **mapping(c.get("evaluation", {}), "evaluation", {"enabled", "samples", "batch_size", "projections", "ode_substeps", "output_grid_points", "seed", "metric_space", "source_split", "reference_split", "time_indices", "solver", "tolerance", "max_nfe"})}
     for key in ("samples", "batch_size", "projections", "ode_substeps", "max_nfe"):
-        if key in evaluation and (type(evaluation[key]) is not int or evaluation[key] < 1):
-            raise ValueError(f"evaluation.{key} must be a positive integer")
+        minimum = 0 if key == "samples" else 1
+        if key in evaluation and (type(evaluation[key]) is not int or evaluation[key] < minimum):
+            raise ValueError(f"evaluation.{key} must be an integer >= {minimum}")
+    if "output_grid_points" in evaluation and (type(evaluation["output_grid_points"]) is not int or evaluation["output_grid_points"] < 2):
+        raise ValueError("evaluation.output_grid_points must be an integer >= 2")
     if type(evaluation["enabled"]) is not bool:
         raise ValueError("evaluation.enabled must be boolean")
     if evaluation.get("metric_space", "dataset") not in ("dataset", "raw", "teacher"):
         raise ValueError("Invalid evaluation.metric_space")
-    if evaluation.get("solver", "rk4") not in ("rk4", "dopri5", "euler"):
+    if evaluation.get("solver", "rk4") not in ("rk4", "dopri5", "euler", "euler_fixed"):
         raise ValueError("Invalid evaluation.solver")
     tolerance = float(evaluation.get("tolerance", 1e-5))
     if not math.isfinite(tolerance) or tolerance <= 0:
