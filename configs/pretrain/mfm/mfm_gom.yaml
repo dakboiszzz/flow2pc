@@ -18,12 +18,17 @@ model:
       activation_geopath: selu
       activation_flow: selu
       time_geopath: true
-      sigma: 0.1
+      sigma: 0.05
       optimal_transport_method: exact
       velocity_metric: land
       gamma_current: 0.125
       rho: 0.001
       alpha_metric: 2
+      n_centers: 100
+      kappa: 1.0
+      metric_epochs: 50
+      metric_patience: 5
+      metric_lr: 0.01
       geopath_optimizer: adam
       geopath_lr: 0.0001
       geopath_weight_decay: 1.0e-05
@@ -45,5 +50,6 @@ training:
 output:
   dir: outputs/pretrain/mfm/gom/default
 wandb:
+  group: gom-mfm
   project: flow2pc
   mode: online

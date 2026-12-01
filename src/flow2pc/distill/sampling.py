@@ -165,3 +165,43 @@ def sample_mmfm_batch(teacher, data, batch_size, device, *, validation=False, in
         )
         target = teacher.velocity(values, times)
     return DistillationBatch(values, times, target_velocity=target)
+
+
+@torch.no_grad()
+def sample_teacher_ode_batch(teacher, data, batch_size, device, *, validation=False,
+                             interval_index=None, ode_substeps=16):
+    """Push unpaired earliest-time rows through the frozen field, then query it.
+
+    One uniform model time is shared by a minibatch. Validation restricts that
+    time to the requested observed interval and uses reserved source rows.
+    No target marginal, OT coupling, geopath or student sampling is involved.
+    """
+    from flow2pc.evaluation.metric_flow import integrate
+
+    require_frozen_teacher(teacher)
+    frames = data.validation_marginals if validation else data.train_marginals
+    source_index = data.observed_indices[0]
+    source = _draw(frames[source_index], batch_size, device).flatten(1)
+    first = float(data.times[source_index])
+    left, right = first, float(data.times[data.observed_indices[-1]])
+    if interval_index is not None:
+        i, j = data.observed_indices[interval_index:interval_index + 2]
+        left, right = float(data.times[i]), float(data.times[j])
+    # The neural velocity field is queried directly, including at the source;
+    # path-matcher anchor exclusions do not apply to this ODE.
+    fraction = float(torch.rand(()).clamp(min=1e-5, max=1 - 1e-5))
+    time = left + fraction * (right - left)
+
+    def velocity(x, t):
+        result = teacher.velocity(x, t)
+        if not torch.isfinite(result).all():
+            raise FloatingPointError("Nonfinite teacher ODE query velocity")
+        return result
+
+    grid = source.new_tensor([first, time])
+    values = integrate(velocity, source, grid, ode_substeps)[-1].detach()
+    times = values.new_full((batch_size,), time)
+    target = teacher.velocity(values, times).detach()
+    if not torch.isfinite(values).all() or not torch.isfinite(target).all():
+        raise FloatingPointError("Nonfinite teacher ODE query batch")
+    return DistillationBatch(values, times, target_velocity=target)

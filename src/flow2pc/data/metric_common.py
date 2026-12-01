@@ -84,7 +84,7 @@ def load_temporal(name, config, metadata):
             raise FileNotFoundError(f"MFM {name} data not found: {path}")
         files = [path]
         dim = int(args["dim"])
-        if name == "eb":
+        if name == "eb" and path.suffix.lower() == ".npz":
             with np.load(path, allow_pickle=False) as archive:
                 values, labels = archive["pcs"][:, :dim], archive["sample_labels"]
             order = np.unique(labels)
@@ -94,7 +94,10 @@ def load_temporal(name, config, metadata):
             archive = anndata.read_h5ad(path, backed="r")
             try:
                 values = np.asarray(archive.obsm["X_pca"][:, :dim])
-                category = archive.obs["day"].astype("category")
+                # Native EB checkpoints use the existing H5AD sample labels;
+                # CITE/MULTI use day labels. Preserve the chosen source file.
+                label_name = "sample_labels" if name == "eb" else "day"
+                category = archive.obs[label_name].astype("category")
                 labels, order = category.to_numpy(), category.cat.categories.to_numpy()
             finally:
                 archive.file.close()

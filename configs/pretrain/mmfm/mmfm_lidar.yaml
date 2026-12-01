@@ -9,7 +9,7 @@ model:
     flow_variance: adaptive2-4-0.01
 data:
   name: mfm_snapshots
-  root: data/mfm/prepared/lidar/seed42
+  root: data/lidar/seed42
   params:
     profile: lidar
 training:
@@ -21,6 +21,9 @@ output:
   dir: outputs/mmfm/lidar/pretrain
 evaluation:
   enabled: true
+  # Native MFM LiDAR visualization uses the validation source and 100 Euler steps.
+  solver: euler_fixed
+  ode_substeps: 100
 wandb:
   project: flow2pc
   mode: online

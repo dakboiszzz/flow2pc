@@ -3,7 +3,26 @@ seed: 42
 model:
   name: mfm
   params:
-    config_path: configs/pretrain/mfm/native/mfm_sphere_source.yaml
+    native:
+      accelerator: gpu
+      devices:
+      - 0
+      data_type: sphere
+      mfm: true
+      dim: 3
+      seeds:
+      - 42
+      whiten: false
+      t_exclude:
+      - 1
+      velocity_metric: land
+      gammas:
+      - 0.08
+      rho: 0.0001
+      alpha_metric: 0.3
+      geopath_lr: 0.02
+      patience_geopath: 10
+      sigma: 0.01
 data:
   name: sphere
   root: data/sphere/seed42
