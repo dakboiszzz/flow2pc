@@ -96,6 +96,46 @@ class PCDistribution:
             if not torch.isfinite(self.log_normalizer):
                 raise FloatingPointError("Nonfinite PC evidence density")
         self.posterior = None
+        self.state_marginals = None
+
+    @torch.no_grad()
+    def feature(self, coordinate):
+        """Exact scalar marginal, optionally conditional on this law's evidence.
+
+        Sum out every other hidden coordinate through the original latent tree.
+        No projection, fitting, parameter update or student ODE is performed.
+        """
+        if type(coordinate) is not int or coordinate not in self.hidden:
+            raise ValueError("Feature must be one of this law's hidden coordinates")
+        if self.posterior is None:
+            evidence = self.evidence[None] if self.observed else self.mean.new_empty((1, 0))
+            emissions = self._emissions(evidence, self.observed)
+            self.posterior = (self._upward(emissions)[1] if self.hclt else
+                              emissions[0] + self.model.mixture_logits.double().log_softmax(-1))
+        if self.state_marginals is None:
+            if self.hclt:
+                root = self.model.root
+                weights = {root: (self.posterior[root][0] + self.model.root_logits.double().log_softmax(-1)).softmax(-1)}
+                queue = deque([root])
+                while queue:
+                    parent = queue.popleft()
+                    for child in self.model.tree_children[parent]:
+                        conditional = (self.adapter.transitions[child] + self.posterior[child][0][None]).softmax(-1)
+                        weights[child] = weights[parent] @ conditional
+                        queue.append(child)
+                self.state_marginals = weights
+            else:
+                self.state_marginals = self.posterior.softmax(-1)
+        if self.hclt:
+            weights = self.state_marginals[coordinate][:, None]
+            if self.model.leaf_distribution == "gaussian-mixture":
+                weights = weights * self.model.leaf_mixture_logits[coordinate].double().softmax(-1)
+            means, scales = self.mean[coordinate], self.log_scale[coordinate].exp()
+        else:
+            weights = self.state_marginals
+            means, scales = self.mean[:, coordinate], self.log_scale[:, coordinate].exp()
+        return ScalarGaussianMixture(means.flatten().cpu().numpy(), scales.flatten().cpu().numpy(),
+                                     weights.flatten().cpu().numpy())
 
     @torch.no_grad()
     def condition(self, observed, values):
@@ -271,3 +311,62 @@ class PCDensityHDR:
         from flow2pc.experiments.e3_1.metrics import EstimatedHDR
 
         return EstimatedHDR.coverage(self, threshold_bank, real, levels)
+
+
+class ScalarGaussianMixture:
+    """Normalized scalar Gaussian mixture for exact PC feature queries."""
+
+    def __init__(self, means, scales, weights):
+        self.means, self.scales, self.weights = [np.asarray(x, dtype=np.float64) for x in (means, scales, weights)]
+        if (self.means.ndim != 1 or not len(self.means) or self.means.shape != self.scales.shape
+                or self.means.shape != self.weights.shape
+                or any(not np.isfinite(x).all() for x in (self.means, self.scales, self.weights))
+                or np.any(self.scales <= 0) or np.any(self.weights < 0)
+                or not np.isclose(self.weights.sum(), 1., atol=1e-8, rtol=0)):
+            raise ValueError("Invalid normalized scalar Gaussian mixture")
+        self.weights = self.weights / self.weights.sum()
+
+    def log_prob(self, values, chunk=256):
+        from scipy.special import logsumexp
+
+        values = np.asarray(values, dtype=np.float64)
+        if values.ndim != 2 or values.shape[1] != 1 or not len(values) or not np.isfinite(values).all():
+            raise ValueError("Scalar densities require finite [N,1] values")
+        with np.errstate(divide="ignore"):
+            log_weights = np.log(self.weights)
+        scores = []
+        for start in range(0, len(values), chunk):
+            block = values[start:start + chunk, 0]
+            z = (block[:, None] - self.means) / self.scales
+            scores.append(logsumexp(log_weights - .5 * z**2 - np.log(self.scales) - .5 * np.log(2 * np.pi), axis=1))
+        result = np.concatenate(scores)
+        if not np.isfinite(result).all():
+            raise FloatingPointError("Nonfinite scalar mixture log density")
+        return result
+
+    def rectangle_probability(self, lower, upper):
+        from scipy.special import ndtr
+
+        lo, hi = float(np.asarray(lower).item()), float(np.asarray(upper).item())
+        if np.isnan(lo) or np.isnan(hi) or lo >= hi:
+            raise ValueError("Scalar event bounds need positive width")
+        a, b = (lo - self.means) / self.scales, (hi - self.means) / self.scales
+        masses = np.where(a >= 0, ndtr(-a) - ndtr(-b), ndtr(b) - ndtr(a))
+        probability = float(np.dot(self.weights, masses))
+        # A normalized positive weighted sum of CDF masses can exceed one by
+        # a few float64 ulps when nearly every component's CDF saturates at one.
+        # Bound only roundoff; nonfinite or materially invalid results must fail.
+        tolerance = 64 * np.finfo(np.float64).eps
+        if not np.isfinite(probability) or not -tolerance <= probability <= 1 + tolerance:
+            raise FloatingPointError(
+                f"Invalid scalar mixture event probability: {probability!r}; "
+                f"bounds=({lo!r}, {hi!r}), components={len(self.weights)}, "
+                f"weight_sum={self.weights.sum()!r}, tolerance={tolerance!r}"
+            )
+        return float(np.clip(probability, 0., 1.))
+
+    def sample(self, count, rng):
+        if type(count) is not int or count < 1:
+            raise ValueError("Sample count must be positive")
+        indices = rng.choice(len(self.means), size=count, p=self.weights)
+        return (self.means[indices] + self.scales[indices] * rng.standard_normal(count))[:, None]

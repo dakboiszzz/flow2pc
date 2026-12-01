@@ -208,6 +208,10 @@ def resolve_config(raw, *, base):
                 "validation_scope",
                 "validation_population_metrics",
                 "source_nll_weight",
+                "source_nll_validation",
+                "observed_nll_weight",
+                "observed_nll_validation_scope",
+                "checkpoint_selection",
                 "student_data",
             },
             {"sampler", "steps", "batch_size", "lr"},
@@ -229,6 +233,26 @@ def resolve_config(raw, *, base):
         if (type(source_weight) not in (int, float)
                 or not isfinite(source_weight) or source_weight < 0):
             raise ValueError("distillation.source_nll_weight must be finite and nonnegative")
+        if "source_nll_validation" in d:
+            if type(d["source_nll_validation"]) is not bool or "source_nll_weight" not in d:
+                raise ValueError("source_nll_validation must be boolean and requires source_nll_weight")
+        if "observed_nll_weight" in d:
+            weight = d["observed_nll_weight"]
+            if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+                raise ValueError("distillation.observed_nll_weight must be finite and nonnegative")
+            if "source_nll_weight" in d or "source_nll_validation" in d:
+                raise ValueError("Choose observed-time NLL or initial-time NLL, not both")
+        if d.get("checkpoint_selection", "velocity_mse") not in ("velocity_mse", "validation_objective"):
+            raise ValueError("checkpoint_selection must be velocity_mse or validation_objective")
+        if d.get("checkpoint_selection") == "validation_objective" and "observed_nll_weight" not in d:
+            raise ValueError("validation_objective checkpoint selection requires observed_nll_weight")
+        if "observed_nll_validation_scope" in d:
+            if ("observed_nll_weight" not in d or d["observed_nll_validation_scope"] not in
+                    ("observed_rows", "heldout_times")):
+                raise ValueError("observed_nll_validation_scope needs observed_nll_weight and observed_rows or heldout_times")
+            if (d["observed_nll_validation_scope"] == "heldout_times"
+                    and d.get("validation_scope") != "heldout_times"):
+                raise ValueError("Held-out density validation requires the existing heldout_times velocity-validation scope")
         if "student_data" in d:
             student_data = mapping(d["student_data"], "distillation.student_data",
                                    {"name", "samples_per_time", "seed"},

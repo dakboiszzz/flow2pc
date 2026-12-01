@@ -56,6 +56,10 @@ def summarize(rows, settings):
 
 
 def run(config):
+    if config["evaluation"].get("query_mode", "joint_hdr") == "feature_queries":
+        from flow2pc.experiments.feature_queries import run as run_features
+
+        return run_features(config)
     selection = select_student(config)
     selection["student_sha256"] = digest(selection["checkpoint"])
     output = Path(config["output"]["dir"])

@@ -88,7 +88,7 @@ def gpu_inventory():
     return inventory
 
 
-def selected_devices(value, inventory):
+def selected_devices(value, inventory, *, minimum=2):
     def resolve(token):
         token = token.strip()
         if token in inventory:
@@ -111,9 +111,10 @@ def selected_devices(value, inventory):
     devices = (
         allowed if value == "auto" else [resolve(token) for token in value.split(",")]
     )
-    if len(devices) < 2 or len(set(devices)) != len(devices):
+    if len(devices) < minimum or len(set(devices)) != len(devices):
         raise ValueError(
             "Select at least two distinct GPUs; no CPU or single-GPU fallback"
+            if minimum == 2 else "Select at least one distinct GPU; no CPU fallback"
         )
     if set(devices) - set(allowed):
         raise ValueError(

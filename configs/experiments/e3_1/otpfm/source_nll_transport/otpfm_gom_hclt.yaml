@@ -1,0 +1,55 @@
+# Frozen source-NLL student: exploratory lowest held-out direct-PC W2 in its ten-run cohort.
+# best.pt within that run was selected by velocity validation; launch does not retune.
+# Retrospective direct-PC E3 pilot; native benchmark W2 outputs are preserved.
+stage: evaluate
+experiment: e3_1
+dataset: gom
+teacher:
+  name: otpfm
+  checkpoint: /data/lthung/flow2pc/otp-fm/migration-check-offline-v2/migrated/gom/W2/seed42/checkpoints/best.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/source-nll-transport-v1/otpfm/gom/gom-otpfm-hclt-source-nll0.03-lr0.001-s0-740686619e43
+  pinned_checkpoint: /data/lthung/flow2pc/distill/source-nll-transport-v1/otpfm/gom/gom-otpfm-hclt-source-nll0.03-lr0.001-s0-740686619e43/checkpoints/best.pt
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  - 3
+  - 5
+  - 7
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 2048
+  tune_samples: 512
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 64
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 20000
+  hdr_representation: full
+  bandwidth_scale: model_std
+  bandwidth_multipliers:
+  - 0.25
+  - 0.5
+  - 1.0
+  - 2.0
+  - 4.0
+logging:
+  mode: online
+  project: flow2pc
+  name: gom-otpfm-e3_1-source-nll0.03-lr0.001-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/transport-source-nll-v1/e3_1/otpfm/gom

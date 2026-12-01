@@ -1,0 +1,56 @@
+# Fixed NLL weight .1 across all six pairs; no held-out-score hyperparameter selection.
+# Full model retained; scalar feature HDRs/events, full-state or full-hidden Energy Score.
+# Retrospective pilot: one MC seed, 128 real held-out cells; no joint high-D HDR claim.
+stage: evaluate
+experiment: e3_1
+dataset: cite50
+teacher:
+  name: otpfm
+  checkpoint: /data/lthung/flow2pc/otp-fm/ali-data-sweep-100/cite50/cite50-c027-h256-l6-lr0.003-b64-w100-tau1-gaussian-imf-s42-8725c92663dd/checkpoints/last.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/source-nll-multidata-v1/otpfm/cite50/cite50-otpfm-hclt-source-nll0.1-s0-3f132c17df5f
+  pinned_checkpoint: /data/lthung/flow2pc/distill/source-nll-multidata-v1/otpfm/cite50/cite50-otpfm-hclt-source-nll0.1-s0-3f132c17df5f/checkpoints/best.pt
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  query_mode: feature_queries
+  query_features:
+  - 0
+  - 1
+  - 2
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 2048
+  tune_samples: 512
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 64
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 20000
+  bandwidth_scale: model_std
+  bandwidth_multipliers:
+  - 0.25
+  - 0.5
+  - 1.0
+  - 2.0
+  - 4.0
+logging:
+  mode: online
+  project: flow2pc
+  name: cite50-otpfm-e3_1-source-nll0.1-full-model-feature-queries
+output:
+  dir: /data/lthung/flow2pc/experiments/cite-source-nll-v1/e3_1/otpfm/cite50

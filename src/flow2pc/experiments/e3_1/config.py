@@ -12,6 +12,7 @@ DEFAULTS = {
     "time_indices": None, "batch_size": 128, "tolerance": 1e-5,
     "max_nfe": 50000, "solver": "dopri5", "ode_steps": 200,
     "student_inference": "direct_pc",
+    "query_mode": "joint_hdr", "query_features": None,
 }
 
 
@@ -22,6 +23,15 @@ def resolve(value):
     result = {**DEFAULTS, **value}
     if result["student_inference"] != "direct_pc":
         raise ValueError("E3 student probabilistic queries require student_inference: direct_pc")
+    if result["query_mode"] not in ("joint_hdr", "feature_queries"):
+        raise ValueError("query_mode must be joint_hdr or feature_queries")
+    features = result["query_features"]
+    if result["query_mode"] == "feature_queries":
+        if (not isinstance(features, list) or not features or features != sorted(set(features))
+                or any(type(i) is not int or i < 0 for i in features)):
+            raise ValueError("Feature queries need explicit sorted unique nonnegative query_features")
+    elif features is not None:
+        raise ValueError("query_features requires query_mode: feature_queries")
     for key in ("tune_samples", "energy_samples", "max_test_samples", "min_test_samples",
                 "representation_samples", "kde_chunk_size", "batch_size", "max_nfe", "ode_steps"):
         if type(result[key]) is not int or result[key] < 2:

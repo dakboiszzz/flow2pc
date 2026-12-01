@@ -133,3 +133,59 @@ def test_missing_or_invalid_validation_score_is_not_replaced_by_emd(experiment, 
     candidate("invalid", .001, validation_score=value)
     with pytest.raises(ValueError, match="No completed, teacher-matched candidate"):
         select_student(config)
+
+
+def combined_candidate(candidate, name="combined", *, weight=1.5):
+    folder = candidate(name, 3., validation_score=.05 - weight * .4)
+    path = folder / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["settings"].update(checkpoint_selection="validation_objective", observed_nll_weight=weight)
+    manifest["observed_density_protocol"] = {"time_indices": [0, 2], "validation_split": "val"}
+    path.write_text(json.dumps(manifest))
+    path = folder / "status.json"
+    state = json.loads(path.read_text())
+    state.update(checkpoint_selection="validation_objective", observed_nll_weight=weight,
+                 best_velocity_selection_score=.05, best_observed_nll_per_dimension=-.4)
+    path.write_text(json.dumps(state))
+    return folder
+
+
+def test_signed_combined_objective_and_pin_provenance(experiment):
+    config, candidate = experiment
+    chosen = combined_candidate(candidate)
+    config["selection"].update(metric="validation_objective",
+                               pinned_checkpoint=str(chosen / "checkpoints/best.pt"))
+    selected = select_student(config)
+    assert selected["score"] == pytest.approx(-.55)
+    assert selected["teacher_emd"] == 2.
+    assert "explicit pinned" in selected["across_runs_selection"]
+    assert "combined validation" in selected["within_run_selection"]
+
+
+def test_combined_score_cannot_be_mislabeled_as_velocity_mse(experiment):
+    config, candidate = experiment
+    combined_candidate(candidate)
+    config["selection"]["metric"] = "validation_selection_score"
+    with pytest.raises(ValueError, match="request validation_objective explicitly"):
+        select_student(config)
+
+
+def test_combined_score_must_match_saved_components(experiment):
+    config, candidate = experiment
+    folder = combined_candidate(candidate)
+    path = folder / "status.json"
+    state = json.loads(path.read_text())
+    state["best_selection_score"] = -10.
+    path.write_text(json.dumps(state))
+    config["selection"]["metric"] = "validation_objective"
+    with pytest.raises(ValueError, match="disagrees with its MSE/NLL"):
+        select_student(config)
+
+
+def test_combined_scores_with_different_weights_are_not_ranked(experiment):
+    config, candidate = experiment
+    combined_candidate(candidate, "weight1", weight=1.)
+    combined_candidate(candidate, "weight2", weight=2.)
+    config["selection"]["metric"] = "validation_objective"
+    with pytest.raises(ValueError, match="protocols/units differ"):
+        select_student(config)
